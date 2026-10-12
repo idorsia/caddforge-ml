@@ -1,0 +1,41 @@
+[build-system]
+requires = ["hatchling", "hatch-vcs"]
+build-backend = "hatchling.build"
+
+[project]
+name = "caddforge-ml"
+description = "Machine learning workflows for the CADDForge toolbox."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "caddforge-core>=0.21.0",
+  "numpy>=1.25",
+  "pandas>=1.5",
+  "scipy>=1.10",
+  "rdkit>=2022.9.5",
+  "scikit-learn>=1.3",
+  "xgboost>=1.7"
+]
+optional-dependencies = { ui = ["streamlit>=1.29", "plotly>=5.15"] }
+dynamic = ["version"]
+authors = [
+  { name = "Manuel Sellner", email = "manuel.sellner@idorsia.com" },
+  { name = "Christoph Sager", email = "christoph.sager@idorsia.com" },
+]
+license = { text = "MIT" }
+
+[project.entry-points."caddforge.tools"]
+ml-simple-gp = "cadd_ml.tool:SimpleGPTool"
+ml-pca = "cadd_ml.tool:PCATool"
+ml-model-zoo = "cadd_ml.tool:ModelZooTool"
+ml-model-factory = "cadd_ml.tool:ModelFactoryTool"
+ml-explore-classifier = "cadd_ml.tool:ExploreClassifierTool"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.version]
+source = "vcs"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/cadd_ml"]
