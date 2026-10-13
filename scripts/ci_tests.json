@@ -1,0 +1,8 @@
+{
+  "modules": [
+    "cadd_ml"
+  ],
+  "tests": [
+    "tests"
+  ]
+}
