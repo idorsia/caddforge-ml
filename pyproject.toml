@@ -8,13 +8,17 @@ description = "Machine learning workflows for the CADDForge toolbox."
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = [
-  "caddforge-core>=0.21.0",
+  "caddforge-core>=0.23.0",
   "numpy>=1.25",
   "pandas>=1.5",
   "scipy>=1.10",
   "rdkit>=2022.9.5",
   "scikit-learn>=1.3",
-  "xgboost>=1.7"
+  "xgboost>=1.7",
+  "annalog==1.0.6",
+  "torch==2.8.0",
+  "chembl-gen-check==0.1.3",
+  "dimorphite-dl==2.1.0",
 ]
 optional-dependencies = { ui = ["streamlit>=1.29", "plotly>=5.15"] }
 dynamic = ["version"]
@@ -30,6 +34,7 @@ ml-pca = "cadd_ml.tool:PCATool"
 ml-model-zoo = "cadd_ml.tool:ModelZooTool"
 ml-model-factory = "cadd_ml.tool:ModelFactoryTool"
 ml-explore-classifier = "cadd_ml.tool:ExploreClassifierTool"
+ml-annalog = "cadd_ml.tool:AnnalogTool"
 
 [tool.hatch.metadata]
 allow-direct-references = true
@@ -39,3 +44,9 @@ source = "vcs"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/cadd_ml"]
+
+[tool.pytest.ini_options]
+markers = [
+  "external: requires external scientific runtimes or bundled reference databases",
+  "slow: long-running scientific integration test excluded from the default CI suite",
+]

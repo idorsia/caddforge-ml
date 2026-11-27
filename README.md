@@ -1,7 +1,7 @@
 # CADDForge ML Tool
 
 Install this plugin with `python -m pip install caddforge-ml`. It depends directly
-on `caddforge-core>=0.21.0`; Python imports and CLI commands still use `caddforge`.
+on `caddforge-core>=0.23.0`; Python imports and CLI commands still use `caddforge`.
 For the complete public toolbox, including user-facing extras, install
 `python -m pip install caddforge`. When migrating an existing environment, uninstall
 the former `caddforge` core distribution before installing renamed core and updated plugins.
@@ -15,6 +15,8 @@ Machine learning workflows for the CADDForge toolbox. The initial tool provides 
 - `tests/`: unit/integration tests.
 - `src/cadd_ml/model_factory/`: orchestrates multiple model-zoo runs in one go.
 - `src/cadd_ml/explore_classifier/`: interactive threshold exploration for classifiers.
+- `src/cadd_ml/analogs/`: ANNalog analogue generation with physchem and precedent filtering.
+- `examples/`: ready-to-edit configuration templates.
 
 ## Tools at a Glance
 - **simple-gp** (regression): lightweight GP with optional PCA preprocessing, log-targets, standardization, and model serialization for predict-only runs.
@@ -22,6 +24,7 @@ Machine learning workflows for the CADDForge toolbox. The initial tool provides 
 - **model-zoo** (regression/classification): unified runner for scikit-learn models (ridge, lasso, elasticnet, bayesian_ridge, logistic_regression, random_forest, extra_trees, svm, knn, gaussian_process, xgboost) with log/standardize targets, time split, and predict-only mode.
 - **model-factory** (regression/classification): runs multiple model-zoo models, aggregates metrics/uncertainty correlations/confusion matrices, and pools artifacts under the main run.
 - **explore-classifier** (classification UI): Streamlit UI to tweak decision thresholds, view live metrics/curves, plot metrics vs threshold, and save thresholds into model artifacts for downstream prediction runs.
+- **annalog** (generative): generates analogues with the ANNalog transformer, runs a measured portfolio for the selected `close`, `balanced`, or `exploratory` mode, and gates every output through structural classification, normalized identity, size-artifact removal, physicochemical scoring, and precedent checks.
 
 ## Simple Gaussian Process Tool (regression)
 
@@ -319,6 +322,512 @@ wf = ExploreClassifierWorkflow(cfg)
 job = wf.prepare_job()
 result = wf.run(job)  # launches Streamlit UI
 ```
+
+## ANNalog Analogue Generator
+
+Generates medicinal-chemistry analogues of one or more seed molecules using the
+[ANNalog](https://github.com/DVNecromancer/ANNalog) SMILES-to-SMILES transformer,
+then post-processes them into a reviewed report.
+
+CADDForge defines three target modes for this workflow: `close`, `balanced`,
+and `exploratory`. Each mode selects a CADDForge portfolio of generator
+settings and enforces its structural category, so a balanced run reports
+balanced molecules only. The old
+five-level fingerprint-based interface and similarity output have been removed.
+
+The seed-relative size window screens out truncated or oversized candidates
+before structural matching. Each mode sets its own tolerance and shares the
+configured absolute heavy-atom bounds.
+
+```bash
+cat > annalog.yaml <<'YAML'
+input_smiles: "CC(C)Cc1ccc(cc1)C(C)C(=O)O"   # or input_path: seeds.smi
+mode: balanced                                # close | balanced | exploratory
+
+targets:
+  target_molecules: 100       # unique, post-filtered molecules per seed
+  strict: false               # true = reach exactly target_molecules or fail
+  min_fraction: 0.8           # non-strict runs may stop at 80 of 100
+  max_rounds: null            # mode-derived; integer pins a cap
+  escalation_growth: 2.0      # widen the beam after each unsuccessful round
+  max_generation_number: 10000
+  max_stalled_rounds: 2       # give up after 2 rounds that add nothing new
+  seeds: [42]                 # consumed one per round, then extended
+
+generation:
+  method: null               # null uses profile; beam | BF-beam | sampling
+  generation_number: null    # mode-derived from target and oversampling
+  temperature: null          # profile-derived; sampling only
+  prefix: null               # null uses profile; 0 disables; N/string overrides
+  filter_invalid: true
+  max_length: 102             # must match the trained checkpoint
+  loops: null                 # profile-derived; integer overrides recursive depth
+  num_workers: 8              # CPU cores this job may use; 0 = auto-detect
+  # device: cpu               # cpu | cuda (defaults to cuda when available)
+
+exclude:
+  path: null                  # optional .smi/.csv/.tsv of structures to suppress
+  match: canonical_smiles     # canonical_smiles | inchikey
+
+
+size:
+  enforce: true
+  min_absolute_delta: 3       # keeps the window usable for small seeds
+  min_heavy_atoms: 6          # absolute floor, survives physchem.enabled: false
+  max_heavy_atoms: 70         # absolute ceiling, survives physchem.enabled: false
+
+physchem:                     # Lipinski rule of five plus Veber, abbreviated here;
+  enabled: true               # false skips descriptors and physchem gating entirely
+  pass_threshold: null        # mode-derived; see show-config for full profile
+
+checks:
+  enabled: true
+  database: chembl            # chembl (literature) | surechembl (patents)
+  severe_alert_catalogs: [PAINS_A, BRENK]
+
+output:
+  table_format: tsv           # tsv | csv
+  include_seed_column: false  # seed_id is always written regardless
+  keep_input_echo: false      # drop molecules identical to their own seed
+  write_sdf: false            # 2D SDF with every column as an SD tag
+YAML
+
+caddforge show-config ml annalog     # complete schema; derived values stay null
+caddforge run ml annalog --config annalog.yaml
+```
+
+Outputs (under `results/`):
+- `analogs.tsv`: one accepted molecule per row with `seed_id`, `rank`, canonical and raw SMILES, the model score, the round, profile and encoding that produced it, the structural edit profile, the seven descriptors, the seed-relative size columns, the enabled check columns, and `mpo_score` / `mpo_pass`.
+- `analogs.smi`: plain SMILES paired with `<seed_id>:<rank>`; this is the `analogs` pipeline output port.
+- `analogs.sdf`: optional, 2D coordinates with all report columns as SD tags.
+- `rejected.tsv`: audit trail with a `reason` column (`invalid`, `input_echo`, `duplicate`, `excluded`, `size_window`, `hard_limit`, `closeness_category`, `closeness_exceeds_cap`, `closeness_insufficient_retention`, `closeness_excessive_ring_changes`, `closeness_unsupported_edit`, `closeness_lomap_zero_score`, `severe_alerts`, `lacan`, `ring_systems`, `check_unavailable`, `mpo_below_threshold`).
+- `results.json`, `resolved_config.json`, `result_record.json`.
+
+ANNalog saves accepted molecules under `partials/analogs-*.smi` in the job
+directory during generation and at the end of each round. After an interruption,
+this file contains the last saved set in acceptance order. A job that finishes
+its rounds but misses the strict target still writes the complete set it found
+to the regular results directory.
+
+### Filtering funnel
+
+Stages run cheap to expensive and short-circuit on the first rejection, so costly
+scoring and database lookups only see molecules that already passed the trivial
+filters:
+
+```
+parse → canonicalize → drop seed echo → deduplicate → exclude list
+  → seed-relative size window → descriptors and hard limits
+  → structural closeness category → severe alerts → ChEMBL precedent checks
+  → MPO aggregate vs pass_threshold
+```
+
+Canonicalization is a correctness requirement, not a nicety: ANNalog emits raw
+decoder output, its beam decoders do not deduplicate at all, and its sampling
+decoder deduplicates only on token sequences. Without canonical forms the unique
+count would include duplicates and exclude-list entries written in another
+spelling would be missed.
+
+#### Molecular identity is not a canonical SMILES
+
+A canonical SMILES identifies a drawing, not a compound. The same species can be
+emitted as different tautomers (2-hydroxypyridine and 2-pyridone) or different
+drawn charge states (`COOH` and `COO-`), each canonicalising differently and
+each inflating the unique count that the convergence loop depends on.
+
+`dedup_normalization` controls the identity key:
+
+| value | behaviour |
+| --- | --- |
+| `canonical` | canonical isomeric SMILES; cheapest, the historical behaviour |
+| `tautomer` | canonical tautomer first. **Default** |
+| `tautomer_uncharged` | also neutralises what can be neutralised, merging drawn charge states |
+
+Measured on 3,445 distinct generated molecules across three seeds, tautomer
+normalisation removed 13 further duplicates (0.38%) and adding neutralisation
+removed 15 (0.44%), at about 2.5 ms per molecule against roughly 38 ms for the
+closeness gate. On one live balanced run it caught 2 extra duplicates. Small,
+but they are factual errors in a uniqueness count.
+
+Enumeration is bounded (64 tautomers, 100 transforms) and a failure falls back
+to the canonical key, which is conservative: it can miss a duplicate but never
+merges two different compounds. The seed's key is built with the same builder,
+so a tautomer of the seed is recognised as the seed rather than reported as an
+analogue of it. Reported structures are always the molecule as generated, never
+the normalised form.
+
+### Target modes: close, balanced, exploratory
+
+`mode` is the only target-class interface. Each mode runs a measured portfolio
+of generation profiles and **gates its output to its own structural category**,
+so asking for `balanced` returns balanced molecules only.
+
+```yaml
+input_smiles: "CC(=O)Nc1ccc(C(=O)O)cc1"
+mode: balanced          # close | balanced | exploratory
+targets:
+  target_molecules: 100
+```
+
+The gate is enabled by default and the first round is deliberately
+oversampled. Explicit generation fields can pin a decoder, temperature or
+prefix while the selected output category remains authoritative. Set
+`closeness.enforce: false` only for diagnostic yield sweeps.
+
+#### How many profiles each mode needs
+
+The mapped gate was used to compare ten generation profiles on citalopram,
+oxcarbazepine, and risperidone. The standard schedules use the following order:
+
+| Mode | Core profiles, in order | Reserves, in order |
+| --- | --- | --- |
+| `close` | `bfbeam_p90`, `beam_p85` | `beam_p75`, `beam_p50` |
+| `balanced` | `beam_p65`, `beam_p75` | `bfbeam_p90`, `beam_p55` |
+| `exploratory` | `samp_t15_var`, `samp_t12_p30`, `beam_p75` | `beam_p50` |
+
+The suffix of a beam profile gives its nominal frozen SMILES prefix
+percentage. The free-tail limit can shorten that prefix for individual seeds.
+The balanced sampling reserve uses a 50% nominal prefix, temperature 1.0
+and randomized encodings. The close and balanced profiles use ten
+randomized encodings and one generation loop.
+
+ANNalog consumes one profile per round and stops when the target or
+`min_fraction` is met. Reserves are attempted when the core leaves a
+shortfall and the round and stall budgets permit more work. `max_rounds`
+defaults to the portfolio length plus one, which permits one escalated
+round. An explicit round limit takes precedence.
+
+See the [portfolio benchmark](benchmarks/annalog-gating/portfolio/REPORT.md)
+for fixed-width yield, cross-profile overlap and observed stopping behavior.
+
+#### Deliberate oversampling
+
+Default generation width is based on the mode and target. The mapped-gate
+portfolio comparison retained the existing factors.
+
+| Mode | Default width relative to target |
+| --- | ---: |
+| `close` | 2.0× |
+| `balanced` | 4.0× |
+| `exploratory` | 1.3× |
+
+Set `generation.generation_number` for a fixed starting width or
+`generation.oversample_factor` for a different multiplier.
+
+### Structural closeness: what a chemist means by "close"
+
+The default `closeness.strategy: mapped` uses structural edit regions and
+directional retention limits. Small decorations can remain close even when two
+attachment positions change. Peripheral ring edits generally rank as balanced.
+Core topology changes and changes in drawn formal charge rank as exploratory
+subject to the same explicit eligibility checks. Every mode still requires an
+exact category match.
+
+For FEP-focused design, select the standard LOMAP gate:
+
+```yaml
+mode: close
+closeness:
+  strategy: lomap
+  lomap_close_min: 0.72
+  lomap_balanced_min: 0.40
+```
+
+ANNalog uses its atom correspondence to compute the installed standard LOMAP
+score. Close requires a score at or above the close threshold. Balanced
+requires a score at or above the balanced threshold and below close.
+Exploratory requires a positive score below the balanced threshold. A score of
+zero receives `closeness_lomap_zero_score`. A failed comparison receives
+`check_unavailable`. Exact mode matching and the rest of the acceptance funnel
+still apply. The mapped gate's retention, ring and edit limits are bypassed
+in this strategy. Both `lomap` and the optional `lomap_hybrid` diagnostic
+strategy require LOMAP and GUFE on the worker.
+The [curated validation set](benchmarks/annalog-gating/reference.csv) covers
+structural transformations, retained structure and eligibility. The report
+includes the category, edit regions, retained fractions and a distance for
+ranking within a category. Fields that could not be evaluated remain blank.
+
+### Closeness compute cost and GPU scaling
+
+The maximum common substructure search runs on CPU. ANNalog filters duplicates,
+size violations and descriptor hard-limit failures before structural matching.
+
+Each round's candidates are scored **in parallel** before the sequential funnel
+walks them. RDKit releases the GIL inside `FindMCS`, so a thread pool suffices -
+measured 3.7x at eight threads on real analogue pairs averaging 850 ms each, with
+no processes and no molecule pickling. The thread budget is
+`generation.num_workers`, shared with generation. In balanced mode on one seed
+this cut MCS time from 31.4 s to 17.1 s and wall time from 62 s to 50 s.
+
+The work is also bounded: each pair has `mcs_timeout_seconds` and the job carries
+a cumulative `max_total_seconds`. Once the budget is spent, remaining molecules
+are reported as `unavailable` and, when enforcing, rejected as
+`check_unavailable` — never silently passed. Run metrics publish
+`closeness_mcs_calls`, `closeness_scoring_wall_seconds`,
+`closeness_mcs_sum_seconds`, `closeness_mcs_timeouts`, and
+`closeness_budget_exhausted`. Wall time controls the budget; summed MCS time may
+be larger under parallel execution and is never mixed into budget enforcement.
+
+Measured GPU comparison, same node (2x RTX 2080 Ti, driver 580.173), 100
+molecules requested from a 32-heavy-atom seed, in-job time excluding scheduler
+wait, identical accepted counts on both devices:
+
+| decoder | CPU, 4 workers | GPU | speedup |
+| --- | --- | --- | --- |
+| beam profile | 27.2 s | 13.7 s | 2.0x |
+| sampling profile | 478.4 s | 385.8 s | 1.2x |
+
+The beam decoders present the whole beam as one batch, which the GPU exploits.
+ANNalog's sampling decoder is a sequential Python loop, so it is latency-bound
+rather than arithmetic-bound and a faster card cannot help it much. Note also
+that sampling is 15-18x slower than beam on either device: decoder choice
+dominates device choice.
+
+For libraries of 1,000–10,000 molecules, candidates are scored in worker-sized
+thread waves under `generation.num_workers`. The default wall-time budget scales
+with target and seed counts; `max_total_seconds` can pin an explicit job-wide
+cap.
+
+### Convergence and escalation
+
+`strict: false` lets a run stop once `min_fraction` of the target is reached and
+report whatever it found. `strict: true` keeps generating until the exact target
+is met, and fails the seed with an actionable message if it cannot be.
+
+Rounds advance through the selected mode's ordered portfolio. The beam
+decoders are deterministic, so profiles vary method, prefix, and exploration
+instead of repeating one request. After the portfolio is exhausted it cycles and
+widens by `escalation_growth`. A stall guard abandons a seed after
+`max_stalled_rounds` rounds that add nothing.
+
+### Check gating
+
+`chembl-gen-check` reports whether a structure's scaffold, generic skeleton and
+ring systems already appear in ChEMBL or SureChEMBL, counts ChEMBL structural
+alerts, and runs LACAN to flag bonds with essentially no database precedent.
+Note the polarity: a `True` means *already present*, so close/balanced modes
+read it as precedent and exploratory mode can expose the inverted novelty label.
+
+Each check takes one of five actions, selected by the mode and overridable via
+`checks.actions`:
+
+| Action | Effect |
+| --- | --- |
+| `report` | emit a column |
+| `flag` | emit a column, a `flag_*` column and a metrics tally |
+| `novelty_label` | emit the inverted sense as `<check>_novel` |
+| `soft_gate` | add a weighted MPO term that can push a molecule below the threshold |
+| `gate` | outright veto, recorded in `rejected.tsv` |
+
+| Mode | scaffold | skeleton | ring systems | severe alerts | alert count | LACAN |
+| --- | --- | --- | --- | --- | --- | --- |
+| close | report | report | soft_gate | soft_gate | report | soft_gate |
+| balanced | report | report | report | soft_gate | soft_gate | flag |
+| exploratory | novelty_label | novelty_label | report | report | report | report |
+
+No mode vetoes on a chemistry check by default. Measured against five marketed drugs,
+both LACAN and the PAINS/BRENK catalogs rejected close analogues that reviewers
+judged reasonable, so both score down instead. Physicochemical hard limits and
+the size window remain the only outright vetoes.
+
+`check_structural_alerts` returns only a count, so it cannot say *which* alerts
+fired. The severe-alert gate is therefore a separate RDKit `FilterCatalog`
+(`checks.severe_alert_catalogs` plus `checks.severe_alert_smarts`) while the
+count remains a reported or softly scored column.
+
+**Severe alerts are counted relative to the seed.** An analogue generator should
+ask "did we introduce a liability the seed did not already have?", not "is this
+molecule flagged?" — three of five marketed drugs tested carry PAINS/BRENK
+alerts themselves (selexipag `Aliphatic_long_chain`; ponesimod `imine_1` and
+`Michael_acceptor_1`; aprocitentan `Aliphatic_long_chain`), and with a prefix
+constraint holding most of the molecule fixed every close analogue inherits
+them. Three columns are reported: `severe_alerts` (newly introduced, the value
+that scores and gates), `severe_alerts_total` (absolute) and
+`severe_alerts_inherited`. A second copy of an inherited alert still counts as
+new, so duplicating a liability is not a free pass.
+
+#### Designing an alert out
+
+Seed-relative counting deliberately gives an inherited alert a free pass, which
+is wrong when the goal is to *remove* the parent's liability. Set
+`checks.severe_alerts_mode: absolute` to count every alert on the molecule:
+
+```yaml
+checks:
+  severe_alerts_mode: absolute     # default is seed_relative
+  actions:
+    severe_alerts: soft_gate       # rank clean analogues above the parent's alert
+    # severe_alerts: gate          # or require the alert to be gone
+```
+
+With `soft_gate` the analogues that removed the alert score above those that
+kept it; with `gate` retaining it is rejected outright. All four columns
+(`severe_alerts`, `_total`, `_inherited`, `_new`) are reported in either mode, so
+the gating column follows the mode while the full picture stays visible.
+
+Every configurable check-gating decision becomes a term in the single MPO profile — `gate` as a hard
+limit, `soft_gate` as a weighted desirability term — so `mpo_score` reflects all
+soft considerations and one precedence rule governs every veto. A check that
+cannot be evaluated while it is gating yields the dedicated `check_unavailable`
+reason, rather than silently passing or masquerading as a scientific rejection.
+
+### Pipeline use
+
+The table is TSV by default and core's `filter.tabular` does not infer the
+delimiter, so a downstream stage must pass it explicitly. Group by `seed_id`
+before selecting, otherwise the result is the globally best molecules across all
+seeds rather than the best per seed:
+
+```yaml
+stages:
+  - id: generate
+    tool: ml/annalog
+    config: annalog.yaml
+    inputs:
+      seeds: prepare.molecules
+
+  - id: best_per_seed
+    type: filter.tabular
+    inputs:
+      table: generate.analogs_table
+    config:
+      input_delimiter: "\t"
+      sort_by: mpo_score
+      ascending: false
+      group_by: seed_id
+      top_n_per_group: 5
+```
+
+### Python API
+
+```python
+from cadd_ml.analogs import AnnalogConfig, AnnalogWorkflow
+
+cfg = AnnalogConfig(
+    input_smiles="CC(C)Cc1ccc(cc1)C(C)C(=O)O",
+    mode="balanced",
+    targets={"target_molecules": 50},
+)
+wf = AnnalogWorkflow(cfg)
+job = wf.prepare_job()
+result = wf.run(job)
+
+print(result.metrics["accepted"], result.metrics["closeness_balanced"])
+print(result.paths["analogs_table"])
+```
+
+`AnnalogWorkflow` also accepts `generator=` and `checker=` overrides, which the
+test suite uses to exercise the full funnel without loading the model or the
+precedent database.
+
+### Upstream components and attribution
+
+This tool depends on, but does not vendor or redistribute, the following
+third-party components. Each is installed from its own distribution and retains
+its own licence:
+
+- [ANNalog](https://github.com/DVNecromancer/ANNalog) (MIT) — the SMILES-to-SMILES
+  transformer, its trained checkpoint and its vocabulary. Installed as the
+  `annalog` distribution; the checkpoint and vocabulary ship inside that package
+  and are loaded from it at runtime, so nothing is copied into `caddforge-ml`.
+  Method described in [J. Cheminform. 10.1186/s13321-026-01186-6](https://doi.org/10.1186/s13321-026-01186-6).
+- [chembl_gen_check](https://github.com/eloyfelix/chembl_gen_check) (MIT) — the
+  ChEMBL and SureChEMBL precedent databases and structural-alert counting, built
+  on [MolBloom](https://github.com/whitead/molbloom) filters.
+- [LACAN](https://github.com/dehaenw/lacan) — the bond-plausibility algorithm
+  exposed through `chembl_gen_check.check_lacan`. Reference: Dehaen, W.,
+  [ChemRxiv 10.26434/chemrxiv.15001196](https://doi.org/10.26434/chemrxiv.15001196).
+- [RDKit](https://www.rdkit.org/) (BSD-3-Clause) — descriptors, fingerprints,
+  canonicalization and the `FilterCatalog` severe-alert catalogs (PAINS, Brenk).
+
+### Known upstream behaviour worked around here
+
+Documented for maintainers, since several design choices exist only because of
+these specifics:
+
+- `SMILESGenerator.generate_smiles` defaults `generation_method` to `'C-beam'`,
+  which the decoder itself rejects; the method is always passed explicitly.
+- The sampling decoder reseeds the process-global `random`, `numpy` and `torch`
+  generators. Every call is wrapped so global RNG state is restored afterwards.
+- `generate_variants` draws from the ambient global RNG and writes non-isomeric
+  SMILES, so randomized encodings are reimplemented with a dedicated
+  `random.Random` and stereochemistry preserved.
+- `recursive_generation_with_beam` forwards a `tokenizer` keyword its callee does
+  not accept, so recursion is implemented in this tool instead.
+- The model vocabulary has 59 tokens and no entries for phosphorus, iodine or
+  boron; unknown tokens are silently mapped to `<unk>`, so seeds are checked up
+  front and reported.
+
+### Compute budget
+
+`generation.num_workers` bounds the CPU cores a job may use, following the same
+convention as `caddforge-docking`'s iDockYa workflow: an explicit positive value
+wins, `0` auto-detects from the allocated runtime's `cpus_per_task`, and a bare
+local run falls back to one core. The default is 8.
+
+The limit is enforced rather than advisory — torch and the BLAS backends are
+pinned to it before the model is built, because torch otherwise starts one thread
+per physical core and a single job quietly occupies a whole shared node.
+
+Measured scaling on one 29-heavy-atom seed: beam width 200 takes 120 s on one
+core, 53 s on four and 34 s on all 36. Sampling barely responds to extra cores
+(60 samples take ~60 s regardless) because ANNalog's sampling decoder is a
+sequential Python loop. Throughput for many seeds therefore comes from running
+jobs side by side with a modest `num_workers` each, not from raising it.
+
+### Small batches
+
+A CPU is usually sufficient for batches of about 100 accepted molecules per
+seed, and it can be practical for 500–1,000 depending on the seed and profile.
+Use `targets.strict: true` when a small batch needs an exact count. For many
+independent seeds, CPU jobs can run in parallel with a modest core allocation.
+
+### Large campaigns
+
+For several thousand accepted analogues per seed, use a CUDA-capable GPU if
+available. On SLURM, request a GPU and set `generation.device: cuda`.
+Structural matching and other filters still use CPU cores.
+
+Plan on roughly **4,000–6,000 accepted molecules per seed** as a starting
+estimate for Balanced mode. In the initial 10,000-target runs, later rounds
+often added only a few hundred new molecules as duplicates and out-of-mode
+structures accumulated. Expect diminishing returns around **6,000** on seeds
+that reach it. The point where yield slows varies by seed and profile, and
+10,000 is a stretch target.
+
+Completed single-seed Balanced runs on drug-like compounds targeted 10,000
+molecules on an RTX 2080 Ti. They took about **1¼–5 hours** and yielded about
+**4,500–6,700** accepted molecules. More demanding seeds can take six hours
+or longer. ANNalog requests unlimited SLURM wall time by default
+(`slurm_time: "0"`). On a cluster that requires a limit, set `slurm_time`
+to a value the partition permits. For a 10,000-target run, allow **10 hours
+or more** if available. Set `slurm_time: null` to use the partition default.
+Actual time depends on the seed, generation profiles, GPU and CPU allocation.
+More wall time gives the configured rounds time to finish. The round budget
+and acceptance yield still determine how many molecules the job returns.
+
+Use `targets.strict: false` for large campaigns so the job can return a
+smaller usable set. Set `targets.min_fraction` to the fraction you are
+comfortable stopping at. See the accepted count
+and stop reason in the results, and use the partial SMILES file after an
+interruption.
+
+### Turning off physicochemical scoring
+
+`physchem.enabled: false` skips descriptor calculation and all physicochemical
+gating: no descriptor is computed or reported, and no hard limit or desirability
+term applies. This is **not** the default.
+
+The size artifact gate is a separate concern and stays in force: the
+seed-relative window plus `size.min_heavy_atoms` / `size.max_heavy_atoms` still
+remove degenerate fragments and run-away decoder output. Precedent-check gating
+is likewise unaffected.
+
+This matters for beyond-rule-of-five chemistry. The default profile is
+calibrated for lead-like molecules, and a seed that already violates it — for
+instance a TPSA above the 180 hard maximum — will have most of its analogues
+suppressed for reasons unrelated to similarity. Either widen
+`physchem.hard_limits` for such a series or disable the block.
 
 ## Next Steps
 - Extend configs for model persistence and cross-validation.
