@@ -325,7 +325,7 @@ result = wf.run(job)  # launches Streamlit UI
 
 ## ANNalog Analogue Generator
 
-Install ANNalog with `pip install "caddforge-ml[annalog]"`.
+Install ANNalog with `python -m pip install "caddforge-ml[annalog]==0.5.0"`.
 
 
 Generates medicinal-chemistry analogues of one or more seed molecules using the
