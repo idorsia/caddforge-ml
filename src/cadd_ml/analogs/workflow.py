@@ -4,21 +4,21 @@ from __future__ import annotations
 
 import json
 import logging
-import sys
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import replace
-from datetime import datetime
 from pathlib import Path
 from time import monotonic
-from typing import Any, TextIO
+from typing import Any
 from uuid import uuid4
 
 from caddforge.core.artifact_sync import ArtifactSyncQueue
-from caddforge.core.filesystem import copy_verified
+from caddforge.core.filesystem import copy_verified, file_sha256
+from caddforge.core.execution import default_run_directory, persist_config
+from caddforge.core.lifecycle import execute_job
+from caddforge.core.reporting import reported_workflow
+from caddforge.core.runtime_context import RuntimeContext, context_from_job
 from caddforge.core.job import Job, JobStatus
-from caddforge.core.job_logs import worker_logging
-from caddforge.core.job_registry import record_job, update_status
+from caddforge.core.job_registry import record_job
 from caddforge.core.progress import StageProgress
 from caddforge.core.result import Result
 from caddforge.core.workflow import Workflow
@@ -113,99 +113,79 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             },
         )
         job.save_metadata(run_dir / "metadata.json")
-        self._write_config(run_dir / "config.json")
+        persist_config(self.config, run_dir)
         record_job(job, registry_path=self.config.registry_path)
         return job
 
-    def run(self, job: Job, context: Any | None = None) -> Result:
-        """Generate analogues, filter them, and write the report files.
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
+        """Run through the core lifecycle for either Python or backend execution."""
+        if context is not None and context.managed_execution:
+            return self._run_science(job, context)
+        runtime = context or context_from_job(job)
+        return execute_job(job, self._run_science, runtime, registry_path=self.config.registry_path)
 
-        Args:
-            job: Prepared job.
-            context: Runtime context supplied by the executor; used to
-                auto-detect the CPU budget when ``generation.num_workers`` is 0.
-
-        Returns:
-            Result: Standardized result with metrics and output paths.
-        """
+    @reported_workflow("cadd_ml.analogs")
+    def _run_science(self, job: Job, context: RuntimeContext) -> Result:
+        if "shard_index" in job.metadata:
+            raise ValueError("ANNalog scatter requires an explicit submission mode, such as individual")
         self._context = context
-        run_dir = job.run_directory or self._default_run_directory(job.id)
-        run_dir.mkdir(parents=True, exist_ok=True)
-        results_dir = run_dir / "results"
-        results_dir.mkdir(parents=True, exist_ok=True)
+        work = self._work_results_dir(context.results_dir, context, job.id)
+        partial_path = context.run_dir / "partials" / f"analogs-{uuid4().hex}.smi"
+        partial_sync = ArtifactSyncQueue(interval_seconds=1.0) if context.allocated_runtime else None
+        original = self.config
+        logger.info("Starting ANNalog analogue generation for job %s", job.id)
+        try:
+            if context.allocated_runtime:
+                self.config = self._stage_inputs(work.parent / f"inputs-{job.id}")
+            metrics, extra, paths, shortfall = self._generate(work, logger, partial_path, partial_sync)
+            extra["artifact_sha256"] = {key: file_sha256(path) for key, path in paths.items()}
+            if work != context.results_dir:
+                paths = self._publish_scratch_results(paths, work, context.results_dir, context, logger)
+            status = JobStatus.FAILED if shortfall else JobStatus.COMPLETED
+            if shortfall:
+                extra["strict_shortfall"] = shortfall
+                logger.error("Strict target not met: %s", shortfall)
+        except Exception as exc:
+            logger.exception("ANNalog analogue generation failed")
+            if context.allocated_runtime:
+                context.retain_scratch("ANNalog execution or publication was interrupted")
+            status = JobStatus.FAILED
+            metrics, extra, paths = {"error": str(exc)}, {"traceback": repr(exc)}, {}
+        finally:
+            self.config = original
+            self._close_runtime_generator(logger)
+            if partial_sync is not None and not partial_sync.finalize().complete:
+                context.retain_scratch("ANNalog partial output publication remains incomplete")
+                logger.warning("ANNalog partial output publication remains incomplete")
+        if partial_path.is_file():
+            paths["analogs_partial_smi"] = partial_path
+        return Result(job.id, self.tool_name, status, metrics, paths, extra)
 
-        partial_path = run_dir / "partials" / f"analogs-{uuid4().hex}.smi"
-        log_path = run_dir / "stdout.log"
-        work_results_dir = self._work_results_dir(results_dir, context, job.id)
-        with self._logging_context(log_path, job.id) as run_logger:
-            run_logger.info("Starting ANNalog analogue generation for job %s", job.id)
-            if work_results_dir != results_dir:
-                run_logger.info(
-                    "Using job-local scratch for ANNalog artifacts: %s",
-                    work_results_dir,
-                )
-            started_at = datetime.now().astimezone()
-            job.started_at = started_at
-            update_status(
-                job.id,
-                JobStatus.RUNNING,
-                started_at=started_at,
-                registry_path=self.config.registry_path,
-            )
+    def _stage_inputs(self, directory: Path) -> AnnalogConfig:
+        """Stage only the configured input files on allocated workers."""
+        from .annalog_backend import CHECKPOINT_FILENAME, VOCAB_FILENAME
 
-            try:
-                metrics, extra, paths, shortfall = self._generate(
-                    work_results_dir, run_logger, partial_path
-                )
-                if work_results_dir != results_dir:
-                    paths = self._publish_scratch_results(
-                        paths,
-                        work_results_dir,
-                        results_dir,
-                        context,
-                        run_logger,
-                    )
-                status = JobStatus.FAILED if shortfall else JobStatus.COMPLETED
-                if shortfall:
-                    run_logger.error("Strict target not met: %s", shortfall)
-                    extra["strict_shortfall"] = shortfall
-            except Exception as exc:  # pragma: no cover - defensive logging
-                run_logger.exception("ANNalog analogue generation failed")
-                status = JobStatus.FAILED
-                metrics = {"error": str(exc)}
-                extra = {"traceback": repr(exc)}
-                paths = {}
-            finally:
-                self._close_runtime_generator(run_logger)
+        def stage(path: Path | None, category: str) -> Path | None:
+            if path is None:
+                return None
+            target = directory / category / path.name
+            copy_verified(path, target)
+            return target
 
-            if partial_path.is_file():
-                paths["analogs_partial_smi"] = partial_path
-
-            result_obj = Result(
-                job_id=job.id,
-                tool_name=self.tool_name,
-                status=status,
-                metrics=metrics,
-                paths=paths,
-                extra=extra,
-            )
-            result_obj.save(results_dir / "result_record.json")
-
-            job.status = status
-            job.finished_at = datetime.now().astimezone()
-            job.save_metadata(run_dir / "metadata.json")
-            update_status(
-                job.id,
-                status,
-                finished_at=job.finished_at,
-                registry_path=self.config.registry_path,
-            )
-            run_logger.info(
-                "ANNalog job %s finished with status %s",
-                job.id,
-                status.value,
-            )
-            return result_obj
+        config = self.config
+        generation = config.generation
+        resources = generation.resources_dir
+        checkpoint = generation.checkpoint_path or (resources / CHECKPOINT_FILENAME if resources else None)
+        vocabulary = generation.vocab_path or (resources / VOCAB_FILENAME if resources else None)
+        return config.model_copy(update={
+            "input_path": stage(config.input_path, "seeds"),
+            "records_manifest": stage(config.records_manifest, "records"),
+            "exclude": config.exclude.model_copy(update={"path": stage(config.exclude.path, "exclude")}),
+            "generation": generation.model_copy(update={
+                "resources_dir": None, "checkpoint_path": stage(checkpoint, "checkpoint"),
+                "vocab_path": stage(vocabulary, "vocabulary"),
+            }),
+        })
 
     @staticmethod
     def _work_results_dir(
@@ -272,7 +252,8 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
         return published
 
     def _generate(
-        self, results_dir: Path, run_logger: logging.Logger, partial_path: Path
+        self, results_dir: Path, run_logger: logging.Logger, partial_path: Path,
+        partial_sync: ArtifactSyncQueue | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path], list[str]]:
         """Run generation for every seed and write the reports.
 
@@ -338,7 +319,13 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             next_save = monotonic() + _PARTIAL_SAVE_INTERVAL
             try:
                 write_smi(staged_partial, [*accepted, *current_seed])
-                copy_verified(staged_partial, partial_path)
+                if partial_sync is None:
+                    copy_verified(staged_partial, partial_path)
+                else:
+                    partial_sync.enqueue_snapshot(
+                        staged_partial, partial_path, snapshot_directory=results_dir / ".snapshots",
+                        preserve_pending=True,
+                    )
             except OSError as exc:
                 run_logger.warning("Could not save partial ANNalog output: %s", exc)
                 return
@@ -352,6 +339,8 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             saved_count = total
 
         for seed in seeds:
+            if cfg.records_manifest:
+                closeness.begin_independent_seed()
             funnel.begin_seed()
             seed_accepted, seed_rejected, seed_stats = self._generate_for_seed(
                 seed, generator, funnel, run_logger, save_partial
@@ -887,7 +876,7 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             ClosenessScorer: Configured scorer and category gate.
         """
         settings = self.config.closeness
-        budget = self._closeness_budget(settings, seed_count=seed_count)
+        budget = self._closeness_budget(settings, seed_count=1 if self.config.records_manifest else seed_count)
         if settings.enforce:
             run_logger.info(
                 "Closeness gate active: accepting %s (per-pair MCS timeout %gs, "
@@ -1068,49 +1057,7 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             run_logger.warning("ANNalog backend cleanup failed: %s", exc)
 
     def _default_run_directory(self, job_id: str) -> Path:
-        if self.config.run_directory:
-            return Path(self.config.run_directory)
-        date_folder = datetime.now().astimezone().date().isoformat()
-        return Path("runs") / date_folder / job_id
-
-    def _write_config(self, path: Path) -> None:
-        data = self.config.model_dump()
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text(json.dumps(data, indent=2, default=str), encoding="utf-8")
-
-    @contextmanager
-    def _logging_context(self, log_path: Path, job_id: str) -> Iterator[logging.Logger]:
-        """Capture timestamped worker events and quiet-stage heartbeats.
-
-        Backends redirect stdout into the standard job log and pass a runtime
-        context, so allocated workers must not open a second competing handler.
-        Direct Python API calls have no context; only there do we own and open
-        ``stdout.log`` ourselves.
-
-        Args:
-            log_path: Standard persistent stdout log path.
-            job_id: Job identifier used to isolate the logger.
-
-        Yields:
-            logging.Logger: Logger configured by core's shared worker helper.
-        """
-        logger_name = f"{__name__}.{job_id}"
-        owned: TextIO | None = None
-        stream: TextIO = sys.stdout
-        if self._context is None:
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            owned = log_path.open("a", encoding="utf-8", buffering=1)
-            stream = owned
-        try:
-            with worker_logging(
-                logger_name,
-                stream,
-                heartbeat_seconds=self.config.progress_interval_seconds,
-            ):
-                yield logging.getLogger(logger_name)
-        finally:
-            if owned is not None:
-                owned.close()
+        return self.config.run_directory or default_run_directory(Path("runs"), job_id)
 
 
 def _median(values: list[float]) -> float:

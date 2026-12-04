@@ -677,6 +677,15 @@ class ClosenessScorer:
         self._mcs_calls = 0
         self._timeouts = 0
         self._budget_exhausted = False
+        self._budget_start = 0.0
+        self._any_budget_exhausted = False
+
+    def begin_independent_seed(self) -> None:
+        """Reset the wall-time limit while retaining aggregate timing counters."""
+        self._budget_start = self._scoring_wall_seconds
+        self._budget_exhausted = False
+        self._profiles.clear()
+        self._rings.clear()
 
     def column_names(self) -> tuple[str, ...]:
         """Return the report columns contributed by this stage."""
@@ -693,7 +702,7 @@ class ClosenessScorer:
             "closeness_scoring_wall_seconds": round(self._scoring_wall_seconds, 2),
             "closeness_mcs_sum_seconds": round(self._mcs_sum_seconds, 2),
             "closeness_mcs_timeouts": self._timeouts,
-            "closeness_budget_exhausted": self._budget_exhausted,
+            "closeness_budget_exhausted": self._any_budget_exhausted,
         }
 
     def seed_rings(self, seed_id: str, seed_mol: Any) -> RingDescriptors:
@@ -793,10 +802,11 @@ class ClosenessScorer:
         budget = self.max_total_seconds
         if (
             budget is not None
-            and self._scoring_wall_seconds >= budget
+            and self._scoring_wall_seconds - self._budget_start >= budget
             and not self._budget_exhausted
         ):
             self._budget_exhausted = True
+            self._any_budget_exhausted = True
             logger.warning(
                 "Closeness MCS budget of %.0fs exhausted after %d call(s); "
                 "remaining molecules will be reported as unavailable",

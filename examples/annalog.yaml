@@ -50,7 +50,7 @@ generation:
   max_length: 102            # must match the trained checkpoint
   loops: null                # profile-derived; set to override recursive depth
   # device: cpu              # defaults to cuda when available, else cpu
-  num_workers: 8             # CPU cores this job may use; 0 = auto-detect
+  num_workers: 0             # CPU cores this job may use; 0 = auto-detect
   # resources_dir: /path/to/ckpt_and_vocab   # defaults to the bundled annalog files
 
 # --- Exclude list: off by default ------------------------------------------ #

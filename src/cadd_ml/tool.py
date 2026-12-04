@@ -15,6 +15,7 @@ from .model_zoo.workflow import ModelZooConfig, ModelZooWorkflow
 from .pca.workflow import PCAConfig, PCAWorkflow
 from .model_factory.workflow import ModelFactoryConfig, ModelFactoryWorkflow
 from .explore_classifier.workflow import ExploreClassifierConfig, ExploreClassifierWorkflow
+from .analogs import distribution as annalog_distribution
 from .analogs.workflow import AnnalogConfig, AnnalogWorkflow
 
 
@@ -84,6 +85,10 @@ class AnnalogTool(ToolPlugin):
     config_cls = AnnalogConfig
     workflow_cls = AnnalogWorkflow
     input_ports = (
+        InputPort("records_manifest", ArtifactKind.FILE, "records_manifest", required=False),
+        InputPort("exclude_file", ArtifactKind.FILE, "exclude", required=False, runtime_selector="exclude.path"),
+        InputPort("checkpoint", ArtifactKind.FILE, "generation", required=False, runtime_selector="generation.checkpoint_path"),
+        InputPort("vocabulary", ArtifactKind.FILE, "generation", required=False, runtime_selector="generation.vocab_path"),
         InputPort(
             "seeds",
             ArtifactKind.MOLECULE_COLLECTION,
@@ -126,9 +131,8 @@ class AnnalogTool(ToolPlugin):
     )
     split_contracts = (
         SplitContract(
-            input_field="input_path",
-            kind=ArtifactKind.MOLECULE_COLLECTION,
-            strategy="auto",
-            merge_outputs={"analogs_table": "tsv", "analogs_smi": "auto"},
+            input_field="input_path", prepare=annalog_distribution.prepare,
+            collect=annalog_distribution.collect, verify=annalog_distribution.verify,
+            retains_inputs=True, legacy_scatter=False,
         ),
     )

@@ -272,11 +272,12 @@ def resolve_num_workers(configured: int, context: Any | None = None) -> int:
     Returns:
         int: The number of cores this job may use, at least 1.
     """
-    if configured > 0:
-        return configured
-    if context is not None:
-        return max(1, int(getattr(context, "cpus_per_task", 1) or 1))
-    return 1
+    if context is not None and getattr(context, "allocated_runtime", False):
+        allocation = max(1, int(context.cpus_per_task))
+        if configured > allocation:
+            raise ValueError(f"ANNalog requested {configured} workers for a {allocation}-CPU allocation")
+        return configured or allocation
+    return configured or 1
 
 
 class _CpuBudgetGuard:
@@ -479,7 +480,7 @@ class AnnalogBackendGenerator:
             self.close()
             raise AnnalogUnavailableError(
                 "The 'annalog' package (and its torch dependency) is required to "
-                "generate analogues. Install caddforge-ml's dependencies, or pass "
+                "generate analogues. Install caddforge-ml[annalog], or pass "
                 "an explicit generator to AnnalogWorkflow."
             ) from exc
         except Exception:

@@ -325,6 +325,9 @@ result = wf.run(job)  # launches Streamlit UI
 
 ## ANNalog Analogue Generator
 
+Install ANNalog with `pip install "caddforge-ml[annalog]"`.
+
+
 Generates medicinal-chemistry analogues of one or more seed molecules using the
 [ANNalog](https://github.com/DVNecromancer/ANNalog) SMILES-to-SMILES transformer,
 then post-processes them into a reviewed report.
@@ -362,7 +365,7 @@ generation:
   filter_invalid: true
   max_length: 102             # must match the trained checkpoint
   loops: null                 # profile-derived; integer overrides recursive depth
-  num_workers: 8              # CPU cores this job may use; 0 = auto-detect
+  num_workers: 0              # use the Slurm allocation, or one local CPU
   # device: cpu               # cpu | cuda (defaults to cuda when available)
 
 exclude:
@@ -401,7 +404,7 @@ Outputs (under `results/`):
 - `analogs.smi`: plain SMILES paired with `<seed_id>:<rank>`; this is the `analogs` pipeline output port.
 - `analogs.sdf`: optional, 2D coordinates with all report columns as SD tags.
 - `rejected.tsv`: audit trail with a `reason` column (`invalid`, `input_echo`, `duplicate`, `excluded`, `size_window`, `hard_limit`, `closeness_category`, `closeness_exceeds_cap`, `closeness_insufficient_retention`, `closeness_excessive_ring_changes`, `closeness_unsupported_edit`, `closeness_lomap_zero_score`, `severe_alerts`, `lacan`, `ring_systems`, `check_unavailable`, `mpo_below_threshold`).
-- `results.json`, `resolved_config.json`, `result_record.json`.
+- `annalog_summary.json`, `resolved_config.json`, `result_record.json`.
 
 ANNalog saves accepted molecules under `partials/analogs-*.smi` in the job
 directory during generation and at the end of each round. After an interruption,
@@ -487,8 +490,7 @@ oxcarbazepine, and risperidone. The standard schedules use the following order:
 
 The suffix of a beam profile gives its nominal frozen SMILES prefix
 percentage. The free-tail limit can shorten that prefix for individual seeds.
-The balanced sampling reserve uses a 50% nominal prefix, temperature 1.0
-and randomized encodings. The close and balanced profiles use ten
+The last balanced reserve uses a 55% nominal beam prefix. The close and balanced profiles use ten
 randomized encodings and one generation loop.
 
 ANNalog consumes one profile per round and stops when the target or
@@ -497,8 +499,10 @@ shortfall and the round and stall budgets permit more work. `max_rounds`
 defaults to the portfolio length plus one, which permits one escalated
 round. An explicit round limit takes precedence.
 
-See the [portfolio benchmark](benchmarks/annalog-gating/portfolio/REPORT.md)
-for fixed-width yield, cross-profile overlap and observed stopping behavior.
+At a 10,000-molecule target, the 55% beam reserve saved 1 h 43 min on
+citalopram and 51 min on oxcarbazepine compared with the sampling reserve.
+Accepted yields changed by +44 and −302 respectively. The risperidone sampling
+baseline timed out, so it provides no paired comparison.
 
 #### Deliberate oversampling
 
@@ -673,6 +677,14 @@ reason, rather than silently passing or masquerading as a scientific rejection.
 
 ### Pipeline use
 
+For a seed file, enable `distribution` with `by: input_path` and a `chunk_size`
+or `chunks` count. In a pipeline, `scatter` also supports an explicit
+`submission: individual` or `submission: array` on Slurm. Seed IDs are
+assigned before partitioning and pooled tables preserve the configured
+delimiter. Distributed runs require per-seed deduplication and the derived
+per-seed MCS budget. A strict-target shortfall leaves its available reports
+and marks the campaign failed.
+
 The table is TSV by default and core's `filter.tabular` does not infer the
 delimiter, so a downstream stage must pass it explicitly. Group by `seed_id`
 before selecting, otherwise the result is the globally best molecules across all
@@ -760,10 +772,9 @@ these specifics:
 
 ### Compute budget
 
-`generation.num_workers` bounds the CPU cores a job may use, following the same
-convention as `caddforge-docking`'s iDockYa workflow: an explicit positive value
-wins, `0` auto-detects from the allocated runtime's `cpus_per_task`, and a bare
-local run falls back to one core. The default is 8.
+`generation.num_workers` defaults to `0`, which uses the Slurm CPU allocation
+or one CPU in an unallocated local run. Explicit values are honored within
+the allocation.
 
 The limit is enforced rather than advisory — torch and the BLAS backends are
 pinned to it before the model is built, because torch otherwise starts one thread

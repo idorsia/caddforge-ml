@@ -61,12 +61,16 @@ jobs:
       - name: Install built wheel and test dependencies
         shell: bash
         run: |-
-          # Hosted wheel tests run on CPU. The CPU build satisfies torch==2.8.0.
+          wheels=(dist/*.whl)
+          python -m pip --isolated install --no-cache-dir --index-url https://pypi.org/simple "${wheels[0]}" pytest packaging 'tomli; python_version < "3.11"'
+          python -c 'import importlib.util; assert importlib.util.find_spec("annalog") is None; assert importlib.util.find_spec("torch") is None'
+          caddforge show-config ml annalog
           python -m pip --isolated install --no-cache-dir --index-url https://download.pytorch.org/whl/cpu 'torch==2.8.0+cpu'
-          python -m pip --isolated install --no-cache-dir --index-url https://pypi.org/simple dist/*.whl pytest packaging 'tomli; python_version < "3.11"'
+          python -m pip --isolated install --no-cache-dir --index-url https://pypi.org/simple "${wheels[0]}[annalog]"
       - name: Test installed wheel outside the checkout
         env:
           MPLBACKEND: Agg
+          ANNALOG_VALIDATE_REVISED: "1"
           OMP_NUM_THREADS: '1'
           OPENBLAS_NUM_THREADS: '1'
         run: python scripts/run_ci_tests.py

@@ -22,6 +22,7 @@ database checks only ever see molecules that already passed the trivial filters.
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -578,6 +579,12 @@ def load_seeds(
     Raises:
         ValueError: If no usable seed could be read.
     """
+    if config.records_manifest:
+        import json
+
+        with config.records_manifest.open(encoding="utf-8") as stream:
+            return [build_seed(row["id"], row["smiles"], dedup)
+                    for row in map(json.loads, stream)]
     if config.input_smiles:
         return [build_seed("seed-1", config.input_smiles, dedup)]
 
@@ -588,7 +595,7 @@ def load_seeds(
     rows = _read_seed_file(path, config)
     seeds: list[Seed] = []
     first_row_by_id: dict[str, int] = {}
-    for index, (identifier, smiles) in enumerate(rows, start=1):
+    for index, identifier, smiles in rows:
         seed_id = str(identifier or f"seed-{index}")
         if seed_id in first_row_by_id:
             raise ValueError(
@@ -604,8 +611,8 @@ def load_seeds(
     return seeds
 
 
-def _read_seed_file(path: Path, config: AnnalogConfig) -> list[tuple[str | None, str]]:
-    """Read ``(identifier, smiles)`` pairs from a seed file.
+def _read_seed_file(path: Path, config: AnnalogConfig) -> Iterator[tuple[int, str | None, str]]:
+    """Read ``(index, identifier, smiles)`` records from a seed file.
 
     Supports ``.smi``/``.smiles``/``.txt`` (whitespace-separated SMILES then an
     optional name) and ``.csv``/``.tsv`` with optional gzip compression.
@@ -615,7 +622,7 @@ def _read_seed_file(path: Path, config: AnnalogConfig) -> list[tuple[str | None,
         config: Tool configuration supplying column overrides.
 
     Returns:
-        list[tuple[str | None, str]]: Identifier/SMILES pairs in file order.
+        Iterator[tuple[int, str | None, str]]: Original indices, identifiers and SMILES.
 
     Raises:
         ValueError: If a delimited file has no resolvable SMILES column.
@@ -634,7 +641,7 @@ def _read_seed_file(path: Path, config: AnnalogConfig) -> list[tuple[str | None,
             smiles_col = config.smiles_column or detect_column(
                 fieldnames, ("smiles", "canonical_smiles", "structure")
             )
-            if not smiles_col:
+            if smiles_col not in fieldnames:
                 raise ValueError(
                     f"Could not find a SMILES column in {path}; set smiles_column explicitly. "
                     f"Columns present: {fieldnames}"
@@ -642,23 +649,20 @@ def _read_seed_file(path: Path, config: AnnalogConfig) -> list[tuple[str | None,
             id_col = config.id_column or detect_column(
                 fieldnames, ("id", "name", "seed_id", "compound_id", "molecule_id")
             )
-            rows: list[tuple[str | None, str]] = []
-            for row in reader:
+            for index, row in enumerate(reader, start=1):
                 smiles = (row.get(smiles_col) or "").strip()
                 if not smiles:
                     continue
                 identifier = (row.get(id_col) or "").strip() if id_col else None
-                rows.append((identifier or None, smiles))
-            return rows
+                yield index, identifier or None, smiles
+        return
 
-    rows = []
     with smart_open(path, "rt") as handle:
-        for line in handle:
+        for index, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped or stripped.startswith("#"):
                 continue
             parts = stripped.split()
             smiles = parts[0]
             identifier = parts[1] if len(parts) > 1 else None
-            rows.append((identifier, smiles))
-    return rows
+            yield index, identifier, smiles

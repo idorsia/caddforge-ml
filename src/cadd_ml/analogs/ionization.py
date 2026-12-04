@@ -75,7 +75,7 @@ def engine_version() -> str:
         return version("dimorphite-dl")
     except PackageNotFoundError as exc:  # pragma: no cover - required dependency
         raise ImportError(
-            "ANNalog structural classification requires 'dimorphite-dl'."
+            "Install caddforge-ml[annalog] to use ANNalog."
         ) from exc
 
 
@@ -88,20 +88,24 @@ def _predict_smiles(canonical_smiles: str) -> tuple[int, str, tuple[str, ...]]:
     then makes output order, rather than the requested pH, decide the charge.
     """
     try:
-        from dimorphite_dl import protonate_smiles
+        from dimorphite_dl.protonate.run import Protonate
 
-        raw_states = protonate_smiles(
-            canonical_smiles,
+        engine = Protonate(
+            smiles_input=[canonical_smiles],
             ph_min=PHYSIOLOGICAL_PH,
             ph_max=PHYSIOLOGICAL_PH,
             precision=0.0,
             max_variants=MAX_VARIANTS,
             validate_output=True,
         )
+        raw_states = engine.to_list()
     except (RuntimeError, ValueError, TypeError) as exc:
         raise IonizationPredictionError(
             f"Dimorphite-DL failed for {canonical_smiles!r}: {exc}"
         ) from exc
+
+    if engine.stats.fallback_used:
+        raise IonizationPredictionError("Dimorphite-DL returned the input after prediction failed")
 
     states: dict[str, int] = {}
     for raw in raw_states:

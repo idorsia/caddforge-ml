@@ -254,11 +254,11 @@ class GenerationSettings(BaseModel):
         description="Torch device. Defaults to cuda when available, else cpu.",
     )
     num_workers: int = Field(
-        default=8,
+        default=0,
         ge=0,
         description=(
             "CPU cores this job may use for generation. 0 means auto-detect "
-            "(allocated runtime CPU count or local CPU count). The limit is "
+            "(allocated runtime CPU count or one local CPU). The limit is "
             "enforced on torch and the BLAS backends, which otherwise default to "
             "every core on the machine. Beam search benefits from several cores; "
             "sampling is a sequential decode loop and gains little beyond one."
@@ -361,7 +361,7 @@ class OutputSettings(BaseModel):
         description="Filename (under results/) for the rejection audit trail.",
     )
     results_filename: str = Field(
-        default="results.json",
+        default="annalog_summary.json",
         description="Filename (under results/) for the run summary.",
     )
     resolved_config_filename: str = Field(
@@ -380,6 +380,15 @@ class OutputSettings(BaseModel):
             if field_name in self.model_fields_set:
                 continue
             object.__setattr__(self, field_name, f"{stem}{suffix}")
+        names = (self.analogs_table_filename, self.analogs_smi_filename,
+                 self.analogs_sdf_filename, self.rejected_filename,
+                 self.results_filename, self.resolved_config_filename)
+        if len(set(names)) != len(names) or any(
+            not name or Path(name).name != name or name in {
+                "..", "results.json", "result_record.json", "progress.json",
+            } for name in names
+        ):
+            raise ValueError("ANNalog outputs require distinct filenames inside results/")
         return self
 
     @property
@@ -894,6 +903,7 @@ class AnnalogConfig(BaseConfig):  # type: ignore[misc]
         default=None,
         description="File of seed molecules (.smi, .csv or .csv.gz). Mutually exclusive with input_smiles.",
     )
+    records_manifest: Path | None = None
     smiles_column: str | None = Field(
         default=None,
         description="SMILES column name for delimited seed files. Auto-detected when omitted.",
@@ -992,7 +1002,9 @@ class AnnalogConfig(BaseConfig):  # type: ignore[misc]
         """
         has_smiles = bool(self.input_smiles and self.input_smiles.strip())
         has_path = self.input_path is not None
-        if has_smiles and has_path:
+        if self.records_manifest and not has_smiles and not has_path:
+            return self
+        if self.records_manifest or (has_smiles and has_path):
             raise ValueError(
                 "input_smiles and input_path are mutually exclusive; provide exactly one."
             )

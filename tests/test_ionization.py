@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from types import SimpleNamespace
 from rdkit import Chem
 
 from cadd_ml.analogs import ionization
@@ -58,6 +59,26 @@ def test_motivating_comparisons_use_predicted_not_drawn_charge() -> None:
     assert amide != amine
 
 
+def _fake_engine(monkeypatch, fake, *, fallback=False):
+    def protonator(**kwargs):
+        return SimpleNamespace(
+            to_list=lambda: fake(kwargs.pop("smiles_input")[0], **kwargs),
+            stats=SimpleNamespace(fallback_used=int(fallback)),
+        )
+
+    monkeypatch.setattr("dimorphite_dl.protonate.run.Protonate", protonator)
+
+
+def test_engine_fallback_does_not_become_a_prediction(monkeypatch) -> None:
+    _fake_engine(monkeypatch, lambda smiles, **options: [smiles], fallback=True)
+    ionization._predict_smiles.cache_clear()
+    try:
+        with pytest.raises(IonizationPredictionError, match="prediction failed"):
+            predict_net_charge(_mol("CC(=O)O"))
+    finally:
+        ionization._predict_smiles.cache_clear()
+
+
 def test_engine_call_is_pinned_to_one_ph_and_zero_precision(monkeypatch) -> None:
     """The library's broad default window must never leak into classification."""
     seen = {}
@@ -66,7 +87,7 @@ def test_engine_call_is_pinned_to_one_ph_and_zero_precision(monkeypatch) -> None
         seen.update(kwargs)
         return [smiles]
 
-    monkeypatch.setattr("dimorphite_dl.protonate_smiles", fake)
+    _fake_engine(monkeypatch, fake)
     ionization._predict_smiles.cache_clear()
     try:
         predict_net_charge(_mol("CCO"))
@@ -79,8 +100,8 @@ def test_engine_call_is_pinned_to_one_ph_and_zero_precision(monkeypatch) -> None
 
 def test_different_charge_variants_fail_instead_of_picking_first(monkeypatch) -> None:
     """Ambiguous engine output cannot become order-dependent classification."""
-    monkeypatch.setattr(
-        "dimorphite_dl.protonate_smiles",
+    _fake_engine(
+        monkeypatch,
         lambda *args, **kwargs: ["CCN", "CC[NH3+]"],
     )
     ionization._predict_smiles.cache_clear()
@@ -93,8 +114,8 @@ def test_different_charge_variants_fail_instead_of_picking_first(monkeypatch) ->
 
 def test_no_parseable_state_fails_explicitly(monkeypatch) -> None:
     """An engine failure never silently falls back to another algorithm."""
-    monkeypatch.setattr(
-        "dimorphite_dl.protonate_smiles",
+    _fake_engine(
+        monkeypatch,
         lambda *args, **kwargs: ["not_a_smiles(("],
     )
     ionization._predict_smiles.cache_clear()
@@ -114,7 +135,7 @@ def test_predictions_are_cached(monkeypatch) -> None:
         calls += 1
         return [smiles]
 
-    monkeypatch.setattr("dimorphite_dl.protonate_smiles", fake)
+    _fake_engine(monkeypatch, fake)
     ionization._predict_smiles.cache_clear()
     try:
         mol = _mol("CCO")

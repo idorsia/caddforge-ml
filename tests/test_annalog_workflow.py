@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from caddforge.core.job import JobStatus
+from caddforge.core.runtime_context import context_from_job
 
 from cadd_ml.analogs.config import AnnalogConfig
 from cadd_ml.analogs.generation import GeneratedSmiles, GenerationRequest
@@ -617,7 +618,7 @@ def test_strict_failure_is_actionable_and_keeps_partial_output(tmp_path: Path) -
 
 def test_interrupted_allocated_run_preserves_partial_analogues(tmp_path: Path) -> None:
     """Accepted molecules are available on persistent storage before a failure."""
-    from types import SimpleNamespace
+    from time import monotonic, sleep
 
     run_dir = tmp_path / "run"
     cfg = AnnalogConfig(
@@ -631,6 +632,9 @@ def test_interrupted_allocated_run_preserves_partial_analogues(tmp_path: Path) -
     class InterruptedGenerator(PoolGenerator):
         def generate(self, seed_smiles, request):
             if self.requests:
+                deadline = monotonic() + 5
+                while not list((run_dir / "partials").glob("*.smi")) and monotonic() < deadline:
+                    sleep(0.02)
                 snapshots = list((run_dir / "partials").glob("*.smi"))
                 assert len(snapshots) == 1
                 assert snapshots[0].read_text().splitlines() == ["CCN\tseed-1:1"]
@@ -638,10 +642,9 @@ def test_interrupted_allocated_run_preserves_partial_analogues(tmp_path: Path) -
             return super().generate(seed_smiles, request)
 
     workflow = AnnalogWorkflow(cfg, generator=InterruptedGenerator(["CCN"]))
-    context = SimpleNamespace(
-        allocated_runtime=True, scratch_dir=tmp_path / "scratch", cpus_per_task=1
-    )
-    result = workflow.run(workflow.prepare_job(), context=context)
+    job = workflow.prepare_job()
+    context = context_from_job(job, allocated_runtime=True, scratch_dir=tmp_path / "scratch", cpus_per_task=1)
+    result = workflow.run(job, context=context)
 
     assert result.status == JobStatus.FAILED
     assert result.metrics["error"] == "interrupted during decoding"
@@ -2311,7 +2314,7 @@ def test_all_output_files_are_produced(tmp_path: Path) -> None:
         assert key in result.paths, key
 
     # The run log is written alongside the job metadata.
-    assert (Path(cfg.run_directory) / "stdout.log").exists()
+    assert (Path(cfg.run_directory) / "worker.log").exists()
     assert (Path(cfg.run_directory) / "metadata.json").exists()
 
 
@@ -2451,7 +2454,7 @@ def test_plugin_declares_its_pipeline_contract() -> None:
     assert AnnalogTool.workflow_cls.tool_name == "annalog"
     assert AnnalogTool.workflow_cls.section == "ml"
 
-    seeds = AnnalogTool.input_ports[0]
+    seeds = next(port for port in AnnalogTool.input_ports if port.name == "seeds")
     assert seeds.name == "seeds"
     assert seeds.kind == ArtifactKind.MOLECULE_COLLECTION
     assert seeds.config_field == "input_path"
@@ -2466,7 +2469,7 @@ def test_plugin_declares_its_pipeline_contract() -> None:
 
     split = AnnalogTool.split_contracts[0]
     assert split.input_field == "input_path"
-    assert split.merge_outputs["analogs_table"] == "tsv"
+    assert split.collect and not split.legacy_scatter
 
 
 def test_output_port_keys_match_the_result_paths(tmp_path: Path) -> None:
@@ -2624,9 +2627,12 @@ def test_num_workers_follows_the_caddforge_convention() -> None:
     from cadd_ml.analogs.annalog_backend import resolve_num_workers
 
     class Context:
+        allocated_runtime = True
         cpus_per_task = 12
 
-    # Explicit value always wins, context or not.
+    with pytest.raises(ValueError, match="12-CPU allocation"):
+        resolve_num_workers(13, Context())
+    # Explicit values within the allocation are honored.
     assert resolve_num_workers(4) == 4
     assert resolve_num_workers(4, Context()) == 4
     # 0 means auto-detect from the allocation.
@@ -2641,11 +2647,11 @@ def test_num_workers_follows_the_caddforge_convention() -> None:
     assert resolve_num_workers(0, Empty()) == 1
 
 
-def test_num_workers_default_is_eight() -> None:
-    """The shipped default bounds a job to eight cores."""
+def test_num_workers_default_uses_allocation() -> None:
+    """The shipped default delegates CPU count to the runtime."""
     cfg = AnnalogConfig(input_smiles=IBUPROFEN)
-    assert cfg.generation.num_workers == 8
-    assert AnnalogConfig.example_dict()["generation"]["num_workers"] == 8
+    assert cfg.generation.num_workers == 0
+    assert AnnalogConfig.example_dict()["generation"]["num_workers"] == 0
 
 
 def test_num_workers_is_recorded_in_provenance(tmp_path: Path) -> None:
@@ -3463,12 +3469,12 @@ def test_workflow_uses_shared_worker_logging_and_stage_progress(tmp_path: Path) 
     result = workflow.run(workflow.prepare_job())
     assert result.status == JobStatus.COMPLETED
 
-    log = (Path(config.run_directory) / "stdout.log").read_text(encoding="utf-8")
+    log = (Path(config.run_directory) / "worker.log").read_text(encoding="utf-8")
     assert "attempt=" in log and "event=" in log
     assert "generation/seed-1:" in log
     assert "stage ETA=" in log
     assert "completed" in log
-    assert "finished with status COMPLETED" in log
+    assert "Publishing execution evidence" in log
 
 
 def test_strict_target_bounds_closeness_prefetch_lookahead(
@@ -3529,11 +3535,6 @@ def test_allocated_runtime_isolates_jobs_in_shared_scratch(tmp_path: Path) -> No
     from types import SimpleNamespace
 
     scratch = tmp_path / "scratch"
-    context = SimpleNamespace(
-        allocated_runtime=True,
-        scratch_dir=scratch,
-        cpus_per_task=1,
-    )
     jobs_and_results = []
     for name, smiles in (("first", "CCN"), ("second", "CCC")):
         config = AnnalogConfig(
@@ -3547,6 +3548,7 @@ def test_allocated_runtime_isolates_jobs_in_shared_scratch(tmp_path: Path) -> No
             config, generator=FakeGenerator([GeneratedSmiles(smiles, -1.0)])
         )
         job = workflow.prepare_job()
+        context = context_from_job(job, allocated_runtime=True, scratch_dir=scratch, cpus_per_task=1)
         result = workflow.run(job, context=context)
         jobs_and_results.append((job, result, smiles))
 
@@ -3605,3 +3607,43 @@ def test_failed_scratch_publication_retains_recovery_evidence(
         )
     assert retained and "publication incomplete" in retained[0]
     assert source.exists(), "scratch source must survive failed publication"
+
+
+@pytest.mark.parametrize("table_format", ["csv", "tsv"])
+def test_distributed_pipeline_preserves_seed_ids_and_table_format(tmp_path, monkeypatch, table_format):
+    import os
+    import cadd_ml
+    import yaml
+    from caddforge import plugins
+    from caddforge.cli.main import app
+    from typer.testing import CliRunner
+
+    _require_real_stack()
+    monkeypatch.setattr(plugins, "_iter_tool_entry_points", lambda: [])
+    monkeypatch.setenv("CADD_FORGE_DEV_PLUGINS", "cadd_ml.tool:AnnalogTool")
+    pythonpath = str(Path(cadd_ml.__file__).resolve().parents[1])
+    monkeypatch.setenv("PYTHONPATH", pythonpath + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "seeds.smi").write_text(f"{IBUPROFEN}\n{NAPROXEN}\n")
+    config = tmp_path / "pipeline.yaml"
+    config.write_text(yaml.safe_dump({
+        "name": "annalog-scatter", "defaults": {"registry_path": "registry.sqlite"},
+        "stages": [
+            {"id": "generate", "tool": "ml/annalog", "config": {
+                "input_path": "seeds.smi", "checks": {"enabled": False},
+                "closeness": {"enforce": False}, "physchem": {"enabled": False},
+                "generation": {"device": "cpu", "method": "beam", "exploration": "normal",
+                               "generation_number": 12},
+                "targets": {"target_molecules": 3, "max_rounds": 1},
+                "output": {"table_format": table_format},
+            }, "scatter": {"by": "input_path", "chunk_size": 1, "submission": "individual"}},
+            {"id": "select", "type": "filter.tabular",
+             "inputs": {"table": "generate.analogs_table"},
+             "config": {"input_delimiter": "," if table_format == "csv" else "\t",
+                        "group_by": "seed_id", "top_n_per_group": 1}},
+        ],
+    }))
+    run = CliRunner().invoke(app, ["pipeline", "run", "--config", str(config)])
+    assert run.exit_code == 0, run.output
+    path = next(tmp_path.glob("runs/**/stages/select/results/filtered_scores.csv"))
+    assert {row["seed_id"] for row in read_table(path, delimiter=",")} == {"seed-1", "seed-2"}
