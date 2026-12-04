@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
-from caddforge.core import ArtifactKind, InputPort, ToolPlugin
+from caddforge.core import (
+    ArtifactKind,
+    InputPort,
+    OutputPort,
+    SplitContract,
+    ToolPlugin,
+)
 
 from .simple_gp.workflow import SimpleGPConfig, SimpleGPWorkflow
 from .model_zoo.workflow import ModelZooConfig, ModelZooWorkflow
 from .pca.workflow import PCAConfig, PCAWorkflow
 from .model_factory.workflow import ModelFactoryConfig, ModelFactoryWorkflow
 from .explore_classifier.workflow import ExploreClassifierConfig, ExploreClassifierWorkflow
+from .analogs import distribution as annalog_distribution
+from .analogs.workflow import AnnalogConfig, AnnalogWorkflow
 
 
 class SimpleGPTool(ToolPlugin):
@@ -67,3 +75,64 @@ class ExploreClassifierTool(ToolPlugin):
     name = "explore-classifier"
     config_cls = ExploreClassifierConfig
     workflow_cls = ExploreClassifierWorkflow
+
+
+class AnnalogTool(ToolPlugin):
+    """Plugin entry class for ANNalog analogue generation."""
+
+    section = "ml"
+    name = "annalog"
+    config_cls = AnnalogConfig
+    workflow_cls = AnnalogWorkflow
+    input_ports = (
+        InputPort("records_manifest", ArtifactKind.FILE, "records_manifest", required=False),
+        InputPort("exclude_file", ArtifactKind.FILE, "exclude", required=False, runtime_selector="exclude.path"),
+        InputPort("checkpoint", ArtifactKind.FILE, "generation", required=False, runtime_selector="generation.checkpoint_path"),
+        InputPort("vocabulary", ArtifactKind.FILE, "generation", required=False, runtime_selector="generation.vocab_path"),
+        InputPort(
+            "seeds",
+            ArtifactKind.MOLECULE_COLLECTION,
+            "input_path",
+            required=False,
+            description="Seed molecules to generate analogues for.",
+        ),
+    )
+    output_ports = (
+        OutputPort(
+            "analogs",
+            ArtifactKind.MOLECULE_COLLECTION,
+            "analogs_smi",
+            description="Accepted analogues as a SMILES file.",
+        ),
+        OutputPort(
+            "analogs_table",
+            ArtifactKind.TABULAR_SCORES,
+            "analogs_table",
+            description=(
+                "Per-molecule table with structural edit categories, provenance, "
+                "descriptors and MPO scores. Written as TSV by default, so a "
+                "downstream filter.tabular stage needs input_delimiter: \"\\t\"."
+            ),
+        ),
+        OutputPort(
+            "analogs_sdf",
+            ArtifactKind.MOLECULE_COLLECTION,
+            "analogs_sdf",
+            required=False,
+            description="Optional SDF with 2D coordinates and all columns as SD tags.",
+        ),
+        OutputPort(
+            "rejected_table",
+            ArtifactKind.TABULAR_SCORES,
+            "rejected_table",
+            required=False,
+            description="Audit trail of discarded molecules and their reasons.",
+        ),
+    )
+    split_contracts = (
+        SplitContract(
+            input_field="input_path", prepare=annalog_distribution.prepare,
+            collect=annalog_distribution.collect, verify=annalog_distribution.verify,
+            retains_inputs=True, legacy_scatter=False,
+        ),
+    )

@@ -8,11 +8,19 @@ from .simple_gp import (
     rbf_kernel,
     fingerprints_from_smiles,
 )
-from .tool import SimpleGPTool, PCATool, ModelZooTool, ModelFactoryTool, ExploreClassifierTool
+from .tool import (
+    SimpleGPTool,
+    PCATool,
+    ModelZooTool,
+    ModelFactoryTool,
+    ExploreClassifierTool,
+    AnnalogTool,
+)
 from .pca import PCAConfig, PCAWorkflow
 from .model_zoo import ModelZooConfig, ModelZooWorkflow
 from .model_factory.workflow import ModelFactoryConfig, ModelFactoryWorkflow
 from .explore_classifier.workflow import ExploreClassifierConfig, ExploreClassifierWorkflow
+from .analogs import AnnalogConfig, AnnalogWorkflow
 
 __all__ = [
     "SimpleGPConfig",
@@ -34,4 +42,7 @@ __all__ = [
     "ExploreClassifierConfig",
     "ExploreClassifierWorkflow",
     "ExploreClassifierTool",
+    "AnnalogConfig",
+    "AnnalogWorkflow",
+    "AnnalogTool",
 ]

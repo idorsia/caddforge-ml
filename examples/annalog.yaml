@@ -1,0 +1,139 @@
+# ANNalog analogue generation.
+#
+# Run with:
+#   caddforge run ml annalog --config annalog.yaml
+#
+# Every field below is optional except the seed source. Mode-derived generation
+# profiles and filters remain null/empty here so saving and reloading this file
+# does not turn them into explicit overrides. Exact runtime values are written to
+# results/resolved_config.json; inspect the complete schema with:
+#   caddforge show-config ml annalog
+
+# --- Seed source: provide exactly one ------------------------------------- #
+input_smiles: "CC(C)Cc1ccc(cc1)C(C)C(=O)O"   # ibuprofen
+# input_path: seeds.smi                       # .smi / .csv / .csv.gz of seeds
+# smiles_column: smiles                       # for delimited seed files
+# id_column: id                               # falls back to a 1-based index
+
+# --- Target mode: generated output is gated to exactly this category -------- #
+mode: balanced               # close | balanced | exploratory
+
+# Used when submitting to SLURM. Set a cluster-approved limit such as "10:00:00".
+slurm_time: "0"              # unlimited; null uses the partition default
+
+# Uniqueness scope: per_seed lets two seeds legitimately share an analogue.
+dedup_scope: per_seed
+
+# --- How many molecules, and how hard to try ------------------------------- #
+targets:
+  target_molecules: 100
+  strict: false              # true = reach exactly target_molecules or fail the seed
+  min_fraction: 0.8          # non-strict runs may stop at 80 of a 100 target
+  max_rounds: null           # mode-derived; set an integer to cap rounds
+  escalation_growth: 2.0     # the beam methods are deterministic, so rounds must escalate
+  max_generation_number: 10000
+  max_stalled_rounds: 2
+  seeds: [42]                # one per round, then continued deterministically
+
+# --- Generation overrides (null uses each mode-portfolio profile) ----------- #
+generation:
+  method: null               # beam | BF-beam | sampling
+  generation_number: null    # derived from target and mode oversampling
+  oversample_factor: null    # mode-derived; set to override
+  temperature: null          # sampling only
+  exploration: null          # normal | variants | recursive
+  variant_number: null       # profile-derived randomized encodings
+  prefix: null               # null = profile; 0 = disable; N/string = override
+  prefix_fraction: null      # set to override every profile per seed
+  prefix_min_free: 10        # characters a fractional prefix must leave free
+  filter_invalid: true
+  max_length: 102            # must match the trained checkpoint
+  loops: null                # profile-derived; set to override recursive depth
+  # device: cpu              # defaults to cuda when available, else cpu
+  num_workers: 0             # CPU cores this job may use; 0 = auto-detect
+  # resources_dir: /path/to/ckpt_and_vocab   # defaults to the bundled annalog files
+
+# --- Exclude list: off by default ------------------------------------------ #
+exclude:
+  path: null                 # .smi / .csv / .tsv of structures to suppress
+  format: auto               # auto | smi | csv | tsv
+  # smiles_column: smiles    # required for delimited files without an obvious column
+  match: canonical_smiles    # canonical_smiles | inchikey
+
+# Structural category thresholds and compute budget. The selected mode is gated
+# by default; set enforce false only for diagnostic yield sweeps.
+closeness:
+  enforce: true
+  strategy: mapped           # set lomap for FEP-focused, score-only closeness gating
+  # lomap_hybrid combines mapped structural rules with LOMAP scoring
+  # lomap_close_min: 0.72
+  # lomap_balanced_min: 0.40
+  # max_parent_deleted_fraction: 0.40
+  # max_added_atoms: 12
+  mcs_timeout_seconds: 20     # whole-second per-pair MCS cap
+  max_total_seconds: null     # adaptive; set seconds to pin a job-wide cap
+  seconds_per_molecule_budget: 0.08
+
+# --- Seed-relative size window: enforced, removes decoder artifacts -------- #
+# This gate is independent of physchem scoring and stays in force even when
+# physchem.enabled is false, so degenerate and run-away output is always removed.
+size:
+  enforce: true
+  # relative_tolerance: null # mode-derived artifact window
+  min_absolute_delta: 3      # keeps the window usable for small seeds
+  min_heavy_atoms: 6         # absolute floor, independent of the seed
+  max_heavy_atoms: 70        # absolute ceiling, independent of the seed
+
+# --- Physicochemical scoring: Lipinski rule of five plus Veber ------------- #
+# Hard limits sit beyond the soft ramps, so the region just past a guideline is
+# scored down rather than vetoed. Overriding one key keeps the rest.
+# Set enabled: false to skip descriptor calculation and physchem gating
+# entirely; the size gate above is unaffected.
+physchem:
+  enabled: true
+  aggregation: weighted_sum  # weighted_sum | weighted_geomean
+  pass_threshold: null      # mode-derived; set to override
+  hard_limits:
+    mw: {max: 600.0}
+    clogp: {min: -3.0, max: 7.0}
+    hbd: {max: 10}
+    hba: {max: 15}
+    tpsa: {max: 180.0}
+    rot_bonds: {max: 15}
+  properties:
+    mw:        {weight: 1.0, type: hump,   params: [150.0, 200.0, 500.0, 550.0]}
+    clogp:     {weight: 1.0, type: hump,   params: [-1.0, 0.0, 5.0, 6.0]}
+    tpsa:      {weight: 1.0, type: hump,   params: [20.0, 40.0, 140.0, 160.0]}
+    hbd:       {weight: 1.0, type: linear, params: [5.0, 7.0],   direction: lower_better}
+    hba:       {weight: 1.0, type: linear, params: [10.0, 12.0], direction: lower_better}
+    rot_bonds: {weight: 1.0, type: linear, params: [10.0, 12.0], direction: lower_better}
+    # heavy_atoms deliberately has no desirability term: mw already represents
+    # size, so a second size term would double-count it in the aggregate. Its
+    # absolute bounds live in the size block so they survive enabled: false.
+
+# --- ChEMBL precedent checks ----------------------------------------------- #
+checks:
+  enabled: true
+  database: chembl           # chembl (literature) | surechembl (patent precedent)
+  lacan_mode: threshold      # threshold (1/0 pass-fail) | score (continuous)
+  lacan_threshold: 0.05
+  severe_alert_catalogs: [PAINS_A, BRENK]
+  severe_alert_smarts: []
+  # seed_relative counts only alerts the seed did not already have, so a
+  # liability inherited from the parent does not penalise its analogues.
+  # Switch to absolute when the goal is to design the parent's alert out.
+  severe_alerts_mode: seed_relative
+  actions: {}                # explicit per-check overrides on top of the mode
+
+# --- Output ---------------------------------------------------------------- #
+output:
+  table_format: tsv          # tsv | csv
+  include_seed_column: false # seed_id is always written regardless
+  keep_input_echo: false     # drop molecules identical to their own seed
+  write_sdf: false           # 2D SDF with every report column as an SD tag
+  write_rejected: true
+  sort_by: null             # mode-derived: edit distance for close, MPO otherwise
+
+# --- Execution ------------------------------------------------------------- #
+backend: local
+# run_directory: runs/my-analogues
