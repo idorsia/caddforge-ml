@@ -400,7 +400,7 @@ caddforge run ml annalog --config annalog.yaml
 ```
 
 Outputs (under `results/`):
-- `analogs.tsv`: one accepted molecule per row with `seed_id`, `rank`, canonical and raw SMILES, the model score, the round, profile and encoding that produced it, the structural edit profile, the seven descriptors, the seed-relative size columns, the enabled check columns, and `mpo_score` / `mpo_pass`.
+- `analogs.tsv`: one accepted molecule per row with `seed_id`, `rank`, canonical and raw SMILES, the model score, the round, profile and encoding that produced it, the structural edit profile, the eight descriptors, the seed-relative size columns, the enabled check columns, and `mpo_score` / `mpo_pass`.
 - `analogs.smi`: plain SMILES paired with `<seed_id>:<rank>`; this is the `analogs` pipeline output port.
 - `analogs.sdf`: optional, 2D coordinates with all report columns as SD tags.
 - `rejected.tsv`: audit trail with a `reason` column (`invalid`, `input_echo`, `duplicate`, `excluded`, `size_window`, `hard_limit`, `closeness_category`, `closeness_exceeds_cap`, `closeness_insufficient_retention`, `closeness_excessive_ring_changes`, `closeness_unsupported_edit`, `closeness_lomap_zero_score`, `severe_alerts`, `lacan`, `ring_systems`, `check_unavailable`, `mpo_below_threshold`).
@@ -525,7 +525,11 @@ directional retention limits. Small decorations can remain close even when two
 attachment positions change. Peripheral ring edits generally rank as balanced.
 Core topology changes and changes in drawn formal charge rank as exploratory
 subject to the same explicit eligibility checks. Every mode still requires an
-exact category match.
+exact category match. Symmetric molecules can produce several equally ranked
+common-substructure embeddings; when they only relabel descriptive edit
+evidence, the deterministically smallest mapping stands, and a pair fails
+closed only when the embeddings would change the category or eligibility
+verdict itself.
 
 For FEP-focused design, select the standard LOMAP gate:
 
@@ -839,6 +843,14 @@ calibrated for lead-like molecules, and a seed that already violates it — for
 instance a TPSA above the 180 hard maximum — will have most of its analogues
 suppressed for reasons unrelated to similarity. Either widen
 `physchem.hard_limits` for such a series or disable the block.
+
+### Aromatic-ring descriptor
+
+`aromatic_rings` is computed and reported for every accepted molecule like the
+other descriptors. Unlike them it carries no default gate: sensible bounds are
+seed-dependent, so opt in through `physchem.hard_limits` or
+`physchem.properties` (specifying either dictionary replaces the shipped
+defaults).
 
 ## Next Steps
 - Extend configs for model persistence and cross-validation.

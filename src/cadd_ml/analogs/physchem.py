@@ -40,6 +40,7 @@ DESCRIPTOR_NAMES: tuple[str, ...] = (
     "hba",
     "rot_bonds",
     "heavy_atoms",
+    "aromatic_rings",
 )
 
 
@@ -61,6 +62,7 @@ def compute_descriptors(mol: Any) -> dict[str, float]:
         "hba": float(rdMolDescriptors.CalcNumHBA(mol)),
         "rot_bonds": float(rdMolDescriptors.CalcNumRotatableBonds(mol)),
         "heavy_atoms": float(mol.GetNumHeavyAtoms()),
+        "aromatic_rings": float(rdMolDescriptors.CalcNumAromaticRings(mol)),
     }
 
 

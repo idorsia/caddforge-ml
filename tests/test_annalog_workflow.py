@@ -1051,8 +1051,30 @@ def test_descriptor_columns_are_written(tmp_path: Path) -> None:
     assert int(float(row["hba"])) == 2
     assert int(float(row["rot_bonds"])) == 4
     assert int(float(row["heavy_atoms"])) == 16
+    assert int(float(row["aromatic_rings"])) == 1
     assert 0.0 <= float(row["mpo_score"]) <= 1.0
     assert row["mpo_pass"] == "True"
+
+
+@pytest.mark.parametrize(
+    ("smiles", "expected"),
+    [
+        ("c1ccccc1", 1),  # benzene
+        ("c1ccc2ccccc2c1", 2),  # naphthalene: fused system counts per ring
+        ("C1CCCCC1", 0),  # cyclohexane
+        ("c1ccc(-c2ccccc2)cc1", 2),  # biphenyl
+        ("CCO", 0),  # acyclic
+    ],
+)
+def test_aromatic_rings_descriptor_counts(smiles: str, expected: int) -> None:
+    """The descriptor counts aromatic SSSR rings, fused systems per ring."""
+    from rdkit import Chem
+
+    from cadd_ml.analogs.physchem import compute_descriptors
+
+    mol = Chem.MolFromSmiles(smiles)
+    assert mol is not None
+    assert compute_descriptors(mol)["aromatic_rings"] == expected
 
 
 def test_rule_of_five_hard_limits_reject_outliers(tmp_path: Path) -> None:
@@ -1108,6 +1130,53 @@ def test_heavy_atoms_has_no_desirability_term_by_default() -> None:
     profile = default_physchem_profile()
     assert "heavy_atoms" not in profile.properties
     assert "mw" in profile.properties
+
+
+def test_aromatic_rings_is_reported_not_gated_by_default() -> None:
+    """Aromatic-ring count ships reported but ungated.
+
+    Sensible bounds are seed-dependent (a fused heteroaromatic seed already
+    counts three or four rings), so the default profile carries neither a
+    desirability term nor a hard limit; users opt in through
+    ``physchem.hard_limits`` or ``physchem.properties``.
+    """
+    from cadd_ml.analogs.config import default_physchem_profile
+
+    profile = default_physchem_profile()
+    assert "aromatic_rings" not in profile.properties
+    assert "aromatic_rings" not in profile.hard_limits
+
+
+def test_aromatic_rings_hard_limit_gates_when_configured(tmp_path: Path) -> None:
+    """An opted-in aromatic-rings hard limit vetoes molecules outright."""
+    cfg = realistic_config(
+        tmp_path, physchem={"hard_limits": {"aromatic_rings": {"max": 1}}}
+    )
+    run_with(cfg, [IBU_AMIDE, NAPROXEN])
+
+    assert accepted_raw(cfg) == [IBU_AMIDE]
+    assert rejections(cfg)[NAPROXEN] == "hard_limit"
+    details = {
+        row["generated_smiles_raw"]: row["detail"]
+        for row in read_table(Path(cfg.run_directory) / "results" / "rejected.tsv")
+    }
+    assert "aromatic_rings=2 above hard maximum 1" in details[NAPROXEN]
+
+
+def test_aromatic_rings_scorer_vetoes_out_of_range_values() -> None:
+    """The scorer honours an aromatic-rings limit like any other property."""
+    from cadd_ml.analogs.config import HardLimit, MpoProfile
+    from cadd_ml.analogs.physchem import MpoScorer
+
+    scorer = MpoScorer(MpoProfile(hard_limits={"aromatic_rings": HardLimit(max=1)}), 0.5)
+
+    scoped = {"aromatic_rings"}
+    assert scorer.check_hard_limits({"aromatic_rings": 1.0}, names=scoped) is None
+
+    outside = scorer.check_hard_limits({"aromatic_rings": 3.0}, names=scoped)
+    assert outside is not None
+    assert outside.veto == "hard_limit"
+    assert "above hard maximum 1" in outside.detail
 
 
 def test_default_profile_encodes_rule_of_five_and_veber() -> None:
@@ -2697,7 +2766,7 @@ def test_disabled_physchem_skips_descriptors_and_gating(tmp_path: Path) -> None:
     assert result.metrics["rejected_mpo_below_threshold"] == 0
 
     row = read_table(Path(cfg.run_directory) / "results" / "analogs.tsv")[0]
-    for descriptor in ("mw", "clogp", "tpsa", "hbd", "hba", "rot_bonds"):
+    for descriptor in ("mw", "clogp", "tpsa", "hbd", "hba", "rot_bonds", "aromatic_rings"):
         assert descriptor not in row, descriptor
     # No score is reported, rather than a misleading zero.
     assert "mpo_score" not in row or row["mpo_score"] == ""

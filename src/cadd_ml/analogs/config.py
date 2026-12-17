@@ -780,6 +780,11 @@ def default_physchem_profile() -> MpoProfile:
     second size term would double-count size in the aggregate. Its hard limits
     are seed-independent artifact protection -- the seed-relative window lives in
     :class:`SizeSettings`.
+
+    ``aromatic_rings`` is computed and reported for every molecule but carries
+    no default term either: sensible bounds are seed-dependent (a fused
+    heteroaromatic seed already counts three or four rings), so gate it by
+    adding an ``aromatic_rings`` entry to ``hard_limits`` or ``properties``.
     """
     return MpoProfile()
 

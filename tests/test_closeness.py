@@ -5,6 +5,8 @@ from __future__ import annotations
 import pytest
 from rdkit import Chem
 
+from cadd_ml.analogs import closeness as closeness_module
+from cadd_ml.analogs import mapped_closeness
 from cadd_ml.analogs.closeness import (
     UNAVAILABLE,
     ClosenessProfile,
@@ -194,3 +196,177 @@ def test_completed_identical_mapping_reports_zero_edits() -> None:
     assert columns["atoms_added"] == 0
     assert columns["atoms_substituted"] == 0
     assert columns["f_parent_retained"] == 1.0
+
+
+# --------------------------------------------------------------------------- #
+# Tied MCS embeddings on symmetric molecules
+# --------------------------------------------------------------------------- #
+
+
+def _edits(**overrides) -> mapped_closeness.MappedEdits:
+    """A neutral mapped-evidence record with overridable fields."""
+    base = {
+        "regions": 1,
+        "ring_replacements": 0,
+        "acyclic_growth": 0,
+        "decoration": False,
+        "local_growth": False,
+        "category_floor": 2,
+        "types": ("core_or_major_ring_edit",),
+        "retained": 5,
+    }
+    base.update(overrides)
+    return mapped_closeness.MappedEdits(**base)
+
+
+def _patched_analyze(monkeypatch: pytest.MonkeyPatch, records: dict) -> None:
+    """Return canned evidence per tied correspondence."""
+    monkeypatch.setattr(
+        mapped_closeness, "analyze", lambda p, c, m: records[tuple(sorted(m.items()))]
+    )
+
+
+def test_tie_with_descriptive_only_evidence_differs_is_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Symmetric embeddings may relabel evidence without changing the verdict.
+
+    Equally ranked MCS embeddings of a symmetric molecule can report the
+    same chemical edit differently -- for instance as a peripheral fragment
+    edit under one embedding and a small decoration under another. As long
+    as every classification- and veto-relevant quantity stays equal, the
+    deterministically smallest mapping stands instead of failing the pair.
+    """
+    parent, child = _mol("c1ccccc1"), _mol("Cc1ccccc1")
+    chosen = ((0, 0), (1, 1))
+    other = ((0, 1), (1, 0))
+    _patched_analyze(monkeypatch, {
+        chosen: _edits(types=("local_element_substitution",)),
+        other: _edits(types=("local_element_substitution", "peripheral_fragment_edit")),
+    })
+    closeness_module._verify_tied_correspondences(
+        parent, child, chosen, {chosen, other}, ClosenessSettings(), 6, 7
+    )
+
+
+@pytest.mark.parametrize(
+    ("chosen_edits", "other_edits"),
+    [
+        (_edits(), _edits(category_floor=1)),
+        (_edits(), _edits(regions=4)),
+        (_edits(), _edits(acyclic_growth=9)),
+        (_edits(), _edits(ring_replacements=3)),
+        # Low retention vetoes the plain mapping; decoration skips the
+        # retention veto, so the two mappings disagree.
+        (_edits(retained=2), _edits(decoration=True, retained=2)),
+    ],
+)
+def test_tie_with_divergent_verdict_fails_closed(
+    monkeypatch: pytest.MonkeyPatch, chosen_edits, other_edits
+) -> None:
+    """A tie that changes category or veto outcome stays fail-closed.
+
+    The category floor moves the category; regions, acyclic growth and ring
+    replacements exceed the exploratory caps for the reference molecule, and
+    decoration flips the retention veto. Each is a real verdict change, so
+    the ambiguity must reject the pair rather than pick a mapping.
+    """
+    parent, child = _mol("c1ccccc1"), _mol("Cc1ccccc1")
+    chosen = ((0, 0), (1, 1))
+    other = ((0, 1), (1, 0))
+    _patched_analyze(monkeypatch, {chosen: chosen_edits, other: other_edits})
+    with pytest.raises(ValueError, match="disagree"):
+        closeness_module._verify_tied_correspondences(
+            parent, child, chosen, {chosen, other}, ClosenessSettings(), 6, 7
+        )
+
+
+def test_score_driven_tie_compares_lomap_categories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Under lomap_hybrid, a tie is accepted only if the score bands agree.
+
+    The evidence (floor one, no decoration or peripheral ring edit) is
+    score-sensitive, so tied embeddings are compared through their actual
+    LOMAP scores: different categories fail closed, the same category is
+    accepted.
+    """
+    pytest.importorskip("lomap")
+    pytest.importorskip("gufe")
+    parent, child = _mol("c1ccccc1"), _mol("Cc1ccccc1")
+    chosen = ((0, 0), (1, 1))
+    other = ((0, 1), (1, 0))
+    edits = _edits(category_floor=1, types=("local_element_substitution",))
+    _patched_analyze(monkeypatch, {chosen: edits, other: edits})
+    settings = ClosenessSettings(strategy="lomap_hybrid")
+
+    scores = iter([0.9, 0.1])
+    monkeypatch.setattr(mapped_closeness, "standard_score", lambda *a: next(scores))
+    with pytest.raises(ValueError, match="disagree"):
+        closeness_module._verify_tied_correspondences(
+            parent, child, chosen, {chosen, other}, settings, 6, 7
+        )
+
+    same_band = iter([0.9, 0.75])
+    monkeypatch.setattr(mapped_closeness, "standard_score", lambda *a: next(same_band))
+    closeness_module._verify_tied_correspondences(
+        parent, child, chosen, {chosen, other}, settings, 6, 7
+    )
+
+
+def test_score_independent_tie_never_scores(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Floor-two evidence is score-independent; a tie must not invoke LOMAP."""
+    monkeypatch.setattr(
+        mapped_closeness,
+        "standard_score",
+        lambda *a: pytest.fail("score-independent tie must not call LOMAP"),
+    )
+    parent, child = _mol("c1ccccc1"), _mol("Cc1ccccc1")
+    chosen = ((0, 0), (1, 1))
+    other = ((0, 1), (1, 0))
+    _patched_analyze(monkeypatch, {
+        chosen: _edits(),
+        other: _edits(regions=2, acyclic_growth=1),
+    })
+    settings = ClosenessSettings(strategy="lomap_hybrid")
+    closeness_module._verify_tied_correspondences(
+        parent, child, chosen, {chosen, other}, settings, 6, 7
+    )
+
+
+def test_symmetric_pair_scores_deterministically(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """End-to-end: a symmetric analogue pair scores without failing closed.
+
+    The pair yields several equally ranked MCS embeddings, so the tie
+    verification must run. Whatever the embeddings relabel, the reported
+    verdict has to be a real category -- never ``unavailable`` -- and has
+    to be stable across repeated calls in both argument orders.
+    """
+    calls = []
+    original = closeness_module._tie_verdict
+
+    def counted(*args, **kwargs):
+        calls.append(True)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(closeness_module, "_tie_verdict", counted)
+    seed = _mol("COc1ccc(Cl)c(Cl)c1")
+    analogue = _mol("O=C(N)c1ccc(Cl)cc1Cl")
+    settings = ClosenessSettings()
+
+    first = score_pair(seed, analogue, settings)
+    second = score_pair(seed, analogue, settings)
+    reversed_order = score_pair(analogue, seed, settings)
+
+    assert calls, "the pair must exercise the tied-embedding verification"
+    assert first.category != UNAVAILABLE, first.detail
+    assert first.category == second.category == "exploratory"
+    assert first.detail == second.detail == ""
+    assert first.transformation_types == second.transformation_types
+    # Both argument orders agree; the reversed call reuses the seed cache
+    # only within one scorer, so this asserts the mapping choice itself.
+    assert reversed_order.category == first.category
