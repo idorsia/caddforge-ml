@@ -396,7 +396,12 @@ def _count_sites(
 
 
 def _mapped_correspondence(
-    parent: Chem.Mol, child: Chem.Mol, query: Chem.Mol
+    parent: Chem.Mol,
+    child: Chem.Mol,
+    query: Chem.Mol,
+    settings: ClosenessSettings,
+    parent_heavy: int,
+    child_heavy: int,
 ) -> dict[int, int]:
     hits = [
         mol.GetSubstructMatches(query, uniquify=False, maxMatches=MAX_MCS_MATCHES + 1)
@@ -430,12 +435,116 @@ def _mapped_correspondence(
                 candidates.add(pairs)
     if not candidates:
         raise ValueError("MCS embeddings do not define a correspondence")
-    first = dict(min(candidates))
-    expected = mapped.analyze(parent, child, first)
-    for pairs in candidates:
-        if mapped.analyze(parent, child, dict(pairs)) != expected:
-            raise ValueError("equally ranked mappings disagree on structural edit evidence")
+    chosen = min(candidates)
+    first = dict(chosen)
+    _verify_tied_correspondences(
+        parent, child, chosen, candidates, settings,
+        parent_heavy, child_heavy,
+    )
     return first
+
+
+def _verify_tied_correspondences(
+    parent: Chem.Mol,
+    child: Chem.Mol,
+    chosen: tuple[tuple[int, int], ...],
+    candidates: set[tuple[tuple[int, int], ...]],
+    settings: ClosenessSettings,
+    parent_heavy: int,
+    child_heavy: int,
+) -> None:
+    """Fail closed only when tied MCS embeddings could change the verdict.
+
+    Symmetric molecules can yield several equally ranked MCS embeddings.
+    The deterministically smallest mapping stands whenever every tied
+    mapping implies the same final closeness verdict: the same category,
+    the same veto reason and the same zero-score veto. Symmetric
+    relabelling of descriptive evidence -- for instance whether a changed
+    group is reported as a peripheral fragment edit or a small decoration,
+    or whether one edit region merges into another -- does not change the
+    verdict, so it is accepted. Only genuine disagreement on the verdict
+    itself fails.
+
+    For score-driven strategies the verdict also depends on the LOMAP
+    score of the chosen correspondence, which is itself mapping
+    dependent. The per-candidate LOMAP score is therefore part of the
+    compared verdict, but only for candidates whose evidence is
+    score-sensitive; score-independent evidence (decorations, category
+    floor two and peripheral-ring edits) needs no extra scoring.
+    """
+    if len(candidates) < 2:
+        return
+    chosen_edits = mapped.analyze(parent, child, dict(chosen))
+    verdict = _tie_verdict(
+        parent, child, chosen, settings, parent_heavy, child_heavy, chosen_edits
+    )
+    for pairs in candidates:
+        if pairs == chosen:
+            continue
+        edits = mapped.analyze(parent, child, dict(pairs))
+        # Identical evidence settles the verdict without resoring, except
+        # when the evidence is score-sensitive: the LOMAP score is itself
+        # mapping dependent even for identical edit evidence.
+        if edits == chosen_edits and not _tie_requires_scores(edits, settings):
+            continue
+        other = _tie_verdict(parent, child, pairs, settings, parent_heavy, child_heavy, edits)
+        if other != verdict:
+            raise ValueError("equally ranked mappings disagree on the closeness verdict")
+    logger.debug(
+        "Tied MCS embeddings produced verdict-equivalent evidence; "
+        "kept the smallest mapping"
+    )
+
+
+def _tie_verdict(
+    parent: Chem.Mol,
+    child: Chem.Mol,
+    pairs: tuple[tuple[int, int], ...],
+    settings: ClosenessSettings,
+    parent_heavy: int,
+    child_heavy: int,
+    edits: mapped.MappedEdits,
+) -> tuple[str, str | None, bool]:
+    """The full closeness verdict one tied correspondence implies.
+
+    This reuses the real classification and veto logic instead of
+    approximating it, so a tie is rejected only when the mapping choice
+    would actually change what the funnel reports or gates on. The veto
+    probe carries exactly the profile fields ``_mapped_veto`` reads; the
+    remaining profile quantities are either mapping-invariant or purely
+    descriptive.
+    """
+    if _tie_requires_scores(edits, settings):
+        score: float | None = mapped.standard_score(parent, child, dict(pairs))
+    elif settings.strategy == "mapped":
+        score = None
+    else:
+        # Score-independent evidence: any score yields the same category,
+        # and the sentinel keeps classify_edits off its None shortcut.
+        score = 0.0
+    category = CATEGORIES[mapped.classify_edits(edits, settings, score)]
+    probe = ClosenessProfile(
+        category=category,
+        atoms_added=child_heavy - len(pairs),
+        f_parent_retained=edits.retained / parent_heavy,
+        f_child_retained=edits.retained / child_heavy,
+    )
+    veto = _mapped_veto(probe, edits, settings)
+    zero_veto = settings.strategy == "lomap" and score == 0
+    return category, veto, zero_veto
+
+
+def _tie_requires_scores(edits: mapped.MappedEdits, settings: ClosenessSettings) -> bool:
+    """Whether the closeness verdict of this evidence depends on the score."""
+    if settings.strategy == "lomap":
+        return True
+    if settings.strategy == "lomap_hybrid":
+        return not (
+            edits.decoration
+            or edits.category_floor == 2
+            or "peripheral_ring_edit" in edits.types
+        )
+    return False
 
 
 def _indexed_bonds(mol: Chem.Mol) -> dict[tuple[int, int], tuple[Any, ...]]:
@@ -529,7 +638,9 @@ def score_pair(
             query = Chem.MolFromSmarts(skeleton.smartsString)
             if query is None or not skeleton.numAtoms:
                 raise ValueError("no connected common heavy-atom substructure")
-            mapping = _mapped_correspondence(parent, child, query)
+            mapping = _mapped_correspondence(
+                parent, child, query, settings, p_desc.heavy_atoms, c_desc.heavy_atoms
+            )
             mapping = mapped.recover_remote_ring(parent, child, mapping)
             profile.mcs_evaluated = True
         edits = mapped.analyze(parent, child, mapping)
