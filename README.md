@@ -23,7 +23,7 @@ Machine learning workflows for the CADDForge toolbox. The initial tool provides 
 - **pca** (preprocessing): standalone PCA with standardized feature handling and explained-variance reporting.
 - **model-zoo** (regression/classification): unified runner for scikit-learn models (ridge, lasso, elasticnet, bayesian_ridge, logistic_regression, random_forest, extra_trees, svm, knn, gaussian_process, xgboost) with log/standardize targets, time split, and predict-only mode.
 - **model-factory** (regression/classification): runs multiple model-zoo models, aggregates metrics/uncertainty correlations/confusion matrices, and pools artifacts under the main run.
-- **explore-classifier** (classification UI): Streamlit UI to tweak decision thresholds, view live metrics/curves, plot metrics vs threshold, and save thresholds into model artifacts for downstream prediction runs.
+- **explore-classifier** (classification UI): Streamlit UI to tweak decision thresholds, view live metrics/curves, plot metrics vs threshold, and save new model versions for downstream prediction runs.
 - **annalog** (generative): generates analogues with the ANNalog transformer, runs a measured portfolio for the selected `close`, `balanced`, or `exploratory` mode, and gates every output through structural classification, normalized identity, size-artifact removal, physicochemical scoring, and precedent checks.
 
 ## Simple Gaussian Process Tool (regression)
@@ -158,7 +158,7 @@ Outputs (under `results/`):
 - `predictions.csv`: includes `id`, `split`, `y_pred`, optional `y_true`, `smiles` when present, and `proba_*` or `y_std` when available. For thresholded classification, `y_true_class` is added.
 - `metrics.json`: task-specific metrics.
 - `results.json`: summary metadata.
-- Model artifact stored under `artifacts/model.joblib` (includes `positive_class` and any saved decision threshold from the explorer).
+- Model artifact stored under `artifacts/model.joblib` (includes `positive_class` and the initial decision threshold).
 - Large predict-only runs can stream in chunks via `predict_chunk_rows` to reduce memory; progress is logged per chunk.
 
 Supported models and tasks:
@@ -309,8 +309,37 @@ caddforge run ml explore-classifier --config explore_classifier.yaml
 ```
 
 - Opens a Streamlit UI to select classifiers (for factory runs), adjust decision threshold (binary only), view confusion matrix and metrics, and save the chosen threshold.
-- Saves threshold JSON under `artifacts/` and also updates the model artifact with the decision threshold when possible (used automatically by model-zoo/model-factory in predict mode).
+- In the unreleased implementation the local UI owns a separate job and listens on loopback. Close the server with Ctrl+C. Closing the browser alone leaves the server running. Unsaved edits are discarded on exit. Saving creates a separate model version under the explorer run.
 - Provides metric vs threshold plots (0.01 steps) to visualize how metrics move with the decision threshold.
+
+### Finite threshold edit (unreleased)
+
+The Host API lists the interactive tool as a session requiring
+`streamlit.session.v1`. Its local batch bridge offers `ml/classifier-threshold`
+for a reviewed edit without a running UI. Train with `ml/model-zoo` using an
+explicit feature list and a binary classifier with probability support.
+Bind the retained model result using its handle. Ordinary uploads cannot
+supply a serialized estimator. Use a trusted environment with matching
+Python, joblib and scikit-learn versions. Loading a joblib file can execute code.
+
+For a trusted local run, save this YAML as `threshold.yaml` and run
+`caddforge run ml classifier-threshold --config threshold.yaml`.
+
+```yaml
+model_path: /trusted/training-run/artifacts/model.joblib
+positive_class: 0
+threshold: 0.7
+```
+
+The worker uses fitted class order and chooses the positive label when its
+probability is at least the threshold. Both labels must be integer-valued.
+Omit the positive class to use the stored label or the second fitted class.
+Each save produces `derivatives/<version>/model.joblib` and `threshold.json`
+with both SHA-256 digests, class order and old and new policy. The source
+stays unchanged. Use the derivative's absolute path as `model_path` for
+Model Zoo prediction. Omitted Model Zoo paths now serialize as null and
+still resolve to `artifacts/model.joblib`.
+
 - Requires `streamlit` and `plotly` installed locally (install with the `ui` extra or add manually).
 
 ### Python API

@@ -26,6 +26,10 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestRegressor, RandomForestClassifier, ExtraTreesRegressor, ExtraTreesClassifier
 from sklearn.svm import SVR, SVC
 import joblib
+from caddforge.core.execution import default_run_directory
+from caddforge.core.filesystem import file_sha256
+from caddforge.core.reporting import reported_workflow, report_stage
+from caddforge.core.runtime_context import RuntimeContext
 
 from caddforge.config import BaseConfig
 from caddforge.core.job import Job, JobStatus
@@ -93,9 +97,9 @@ class ModelZooConfig(BaseConfig):  # type: ignore[misc]
     mode: Literal["train", "predict"] = Field(
         default="train", description="Train (fit+predict) or predict-only using a saved model."
     )
-    model_path: Path = Field(
-        default=Path("artifacts/model.joblib"),
-        description="Path to save/load the serialized model (relative paths go under run_dir/artifacts).",
+    model_path: Path | None = Field(
+        default=None,
+        description="Path to save/load the serialized model, default artifacts/model.joblib (relative paths go under run_dir/artifacts).",
     )
     standardize_targets: bool = Field(
         default=False,
@@ -270,7 +274,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         record_job(job, registry_path=self.config.registry_path)
         return job
 
-    def run(self, job: Job) -> Result:
+    @reported_workflow(__name__)
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         """Execute training or prediction for the configured model."""
         run_dir = job.run_directory or self._default_run_directory(job.id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -287,6 +292,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         job.started_at = started_at
         update_status(job.id, JobStatus.RUNNING, started_at=started_at, registry_path=self.config.registry_path)
 
+        report_stage("Predict" if self.config.mode == "predict" else "Train and evaluate")
         try:
             if self.config.mode == "predict":
                 metrics_out, extra, paths = self._predict_only(results_dir, artifacts_dir, log_path, run_logger)
@@ -544,6 +550,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             "log": log_path,
         }
         extra = {
+            "retained_sha256": {"model_artifact": file_sha256(model_path)},
             "feature_columns": feature_cols,
             "target_column": cfg.target_column,
             "model": cfg.model_name,
@@ -878,7 +885,9 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         steps.append(("model", estimator))
         return Pipeline(steps)
 
-    def _resolve_model_path(self, model_path: Path, results_dir: Path, artifacts_dir: Path) -> Path:
+    def _resolve_model_path(self, model_path: Path | None, results_dir: Path, artifacts_dir: Path) -> Path:
+        if model_path is None:
+            return artifacts_dir / "model.joblib"
         if model_path.is_absolute():
             return model_path
         if model_path.parts and model_path.parts[0] == "artifacts":
@@ -904,8 +913,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
     def _default_run_directory(self, job_id: str) -> Path:
         if self.config.run_directory:
             return Path(self.config.run_directory)
-        date_folder = datetime.now().astimezone().date().isoformat()
-        return Path("runs") / date_folder / job_id
+        return default_run_directory("runs", job_id)
 
     def _write_config(self, path: Path) -> None:
         data = self.config.model_dump()

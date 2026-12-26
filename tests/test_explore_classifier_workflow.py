@@ -2,7 +2,10 @@ import json
 
 import pandas as pd
 
-from cadd_ml.explore_classifier.workflow import ExploreClassifierConfig, ExploreClassifierWorkflow
+from cadd_ml.explore_classifier.workflow import (
+    ExploreClassifierConfig,
+    ExploreClassifierWorkflow,
+)
 from caddforge.core.job import JobStatus
 
 
@@ -47,4 +50,138 @@ def test_explore_classifier_run_smoke(tmp_path, monkeypatch):
 
     assert called.get("flag") is True
     assert result.status == JobStatus.COMPLETED
-    assert (results_dir / "explore_classifier_result.json").exists()
+    assert job.id != job_id
+    assert (job.run_directory / "results" / "explore_classifier_result.json").exists()
+    assert list(results_dir.iterdir()) == [results_dir / "predictions.csv"]
+    assert not (run_dir / "explore_classifier_meta.json").exists()
+
+
+def test_immutable_threshold_versions(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    import joblib
+    import numpy as np
+    import pytest
+    from cadd_ml.explore_classifier.derivative import (
+        positive_probabilities,
+        save_derivative,
+    )
+    from caddforge.core.filesystem import file_sha256
+
+    source = fitted(tmp_path)
+    original = file_sha256(source)
+    root = tmp_path / "versions"
+    frame = pd.DataFrame(
+        {"proba_0": [0.7, 0.69, 0.95, 0.10], "proba_1": [0.3, 0.31, 0.05, 0.90]}
+    )
+    observed = positive_probabilities(frame, [0, 2], 0)
+    assert np.where(observed >= 0.70, 0, 2).tolist() == [0, 2, 0, 2]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        paths = list(
+            pool.map(lambda t: save_derivative(source, root, t, 0), [0.70, 0.80])
+        )
+    assert paths[0] != paths[1]
+    for directory, value in zip(paths, [0.70, 0.80]):
+        bundle = joblib.load(directory / "model.joblib")
+        assert bundle.positive_class == 0 and bundle.decision_threshold == value
+        np.testing.assert_array_equal(
+            bundle.pipeline.predict_proba([[2]]),
+            joblib.load(source).pipeline.predict_proba([[2]]),
+        )
+        assert (
+            json.loads((directory / "threshold.json").read_text())["source_sha256"]
+            == original
+        )
+    with pytest.raises(ValueError, match="fitted label"):
+        save_derivative(source, root, 0.2, 1)
+    with pytest.raises(ValueError, match="changed"):
+        save_derivative(source, root, 0.2, 0, expected="stale")
+    for invalid in [np.nan, -1, 1.01]:
+        with pytest.raises(ValueError):
+            save_derivative(source, root, invalid, 0)
+        with pytest.raises(ValueError):
+            positive_probabilities(frame.assign(proba_0=invalid), [0, 2], 0)
+
+    def fail(bundle, path):
+        path.write_bytes(b"partial")
+        raise OSError("full")
+
+    monkeypatch.setattr(joblib, "dump", fail)
+    with pytest.raises(OSError, match="full"):
+        save_derivative(source, root, 0.1, 0)
+    assert set(root.iterdir()) == set(paths)
+    assert file_sha256(source) == original
+
+
+def fitted(root):
+    import joblib
+    from sklearn.linear_model import LogisticRegression
+    from sklearn.pipeline import make_pipeline
+    from cadd_ml.model_zoo.workflow import FittedModelBundle
+
+    pipeline = make_pipeline(LogisticRegression()).fit(
+        [[1], [2], [3], [4]], [0, 0, 2, 2]
+    )
+    source = root / "original.joblib"
+    joblib.dump(
+        FittedModelBundle(
+            pipeline,
+            "classification",
+            "logistic_regression",
+            ["x"],
+            None,
+            [],
+            2048,
+            2,
+            True,
+            False,
+            None,
+            None,
+            None,
+            "none",
+        ),
+        source,
+    )
+    return source
+
+
+def test_streamlit_threshold(tmp_path):
+    import pytest
+    from pathlib import Path
+    import cadd_ml.explore_classifier.workflow as module
+    from caddforge.core.filesystem import file_sha256
+
+    app = pytest.importorskip("streamlit.testing.v1")
+    pytest.importorskip("plotly")
+    model = fitted(tmp_path)
+    digest = file_sha256(model)
+    table = tmp_path / "predictions.csv"
+    table.write_text(
+        "y_true,proba_0,proba_1\n0,.70,.30\n0,.69,.31\n2,.95,.05\n2,.10,.90\n"
+    )
+    (tmp_path / "explore_classifier_meta.json").write_text(
+        json.dumps(
+            {
+                "default_model": None,
+                "models": [
+                    dict(
+                        name="example",
+                        positive_class=0,
+                        predictions_path=str(table),
+                        artifact_path=str(model),
+                        sha256=digest,
+                    )
+                ],
+            }
+        )
+    )
+    script = tmp_path / "app.py"
+    script.write_bytes(Path(module.__file__).with_name("app.py").read_bytes())
+    ui = app.AppTest.from_file(str(script), default_timeout=20).run()
+    assert not ui.exception
+    ui.slider[0].set_value(0.70).run()
+    assert ui.table[0].value.values.tolist() == [[1, 1], [1, 1]]
+    assert not (tmp_path / "derivatives").exists()
+    ui.button[0].click().run()
+    assert ui.success and not ui.exception
+    assert file_sha256(model) == digest

@@ -76,6 +76,19 @@ jobs:
         run: python scripts/run_ci_tests.py
       - name: Check installed dependencies
         run: python -m pip check
+      - name: Check installed classifier threshold editing with the frozen Host v1 client
+        env:
+          OPENBLAS_NUM_THREADS: '1'
+        run: |-
+          # Keep testing the public Core above while the Host API awaits release.
+          if ! python -c 'from caddforge.host import RetainedSource' ; then
+            python -m pip --isolated install --force-reinstall --no-deps 'git+https://github.com/idorsia/caddforge-core.git@035958c51595cd7f7b8922cecb8fb43d26ce6c6e'
+          fi
+          python -c 'import caddforge.host.conformance'
+          python -m pip check
+          python -m pip install "streamlit>=1.29" "plotly>=5.15"
+          python scripts/run_ci_tests.py
+
   publish:
     name: Publish to PyPI
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')

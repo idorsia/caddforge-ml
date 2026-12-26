@@ -30,6 +30,7 @@ ml-pca = "cadd_ml.tool:PCATool"
 ml-model-zoo = "cadd_ml.tool:ModelZooTool"
 ml-model-factory = "cadd_ml.tool:ModelFactoryTool"
 ml-explore-classifier = "cadd_ml.tool:ExploreClassifierTool"
+ml-classifier-threshold = "cadd_ml.tool:ThresholdTool"
 ml-annalog = "cadd_ml.tool:AnnalogTool"
 
 [tool.hatch.metadata]
