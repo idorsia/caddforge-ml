@@ -36,6 +36,7 @@ from .filters import (
     SizeWindow,
     build_size_window,
     detect_column,
+    checked_rows,
 )
 from .generation import GeneratedSmiles
 from .physchem import DESCRIPTOR_NAMES, MpoScorer, compute_descriptors
@@ -227,6 +228,8 @@ def build_seed(
     Raises:
         ValueError: If the seed SMILES cannot be parsed.
     """
+    if any(c in seed_id for c in "\t\n\r"):
+        raise ValueError("Seed IDs must fit a single SMILES field")
     mol = parse_smiles(smiles)
     if mol is None:
         raise ValueError(f"Seed {seed_id!r} is not a valid SMILES: {smiles!r}")
@@ -651,12 +654,8 @@ def _read_seed_file(path: Path, config: AnnalogConfig) -> Iterator[tuple[int, st
             )
             if id_col and id_col not in fieldnames:
                 raise ValueError(f"Missing seed ID column {id_col}")
-            if len(set(fieldnames)) != len(fieldnames):
-                raise ValueError("Expected unique seed column names")
-            for index, row in enumerate(reader, start=1):
+            for index, row in enumerate(checked_rows(reader, smiles_col), start=1):
                 smiles = (row.get(smiles_col) or "").strip()
-                if not smiles:
-                    continue
                 identifier = (row.get(id_col) or "").strip() if id_col else None
                 yield index, identifier or None, smiles
         return

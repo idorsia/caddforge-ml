@@ -143,3 +143,82 @@ def test_annalog_host(tmp_path):
     assert empty["analogs_smi"] == b""
     assert len(empty["analogs_table"].splitlines()) == 1
     assert len(empty["rejected_table"].splitlines()) > 1
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [
+        "smiles,smiles\nCCO,CCN\n",
+        "id,smiles\na,CCO\nb,\n",
+        "id,smiles\na,CCO,CCC\n",
+    ],
+)
+def test_malformed_sources(tmp_path, contents):
+    from cadd_ml.analogs.config import AnnalogConfig, ExcludeSettings
+    from cadd_ml.analogs.filters import load_exclude_list
+    from cadd_ml.analogs.postprocess import load_seeds
+
+    path = tmp_path / "molecules.csv"
+    path.write_text(contents)
+    with pytest.raises(ValueError):
+        load_seeds(AnnalogConfig(input_path=path))
+    with pytest.raises(ValueError):
+        load_exclude_list(ExcludeSettings(path=path))
+
+
+def test_ambiguous_smi_id(tmp_path):
+    from cadd_ml.analogs.config import AnnalogConfig
+    from cadd_ml.analogs.postprocess import load_seeds
+
+    path = tmp_path / "molecules.csv"
+    path.write_text('id,smiles\n"one\ntwo",CCO\n')
+    with pytest.raises(ValueError, match="Seed IDs"):
+        load_seeds(AnnalogConfig(input_path=path))
+
+
+def test_pooled_workbench_table(tmp_path, monkeypatch):
+    from caddforge.core import Job, JobStatus, Result
+    from caddforge.core.filesystem import file_sha256
+    from cadd_ml.analogs import distribution
+    from cadd_ml.analogs.config import AnnalogConfig
+
+    config = AnnalogConfig(input_smiles="CCO")
+    parent = Job(
+        id="parent",
+        tool_name="annalog",
+        run_directory=tmp_path / "parent",
+        metadata={"gui_contract_version": 1},
+    )
+    children = []
+    results = {}
+    for key in ["a", "b"]:
+        root = tmp_path / key
+        root.mkdir()
+        children.append(Job(id=key, tool_name="annalog", run_directory=root))
+        paths = {}
+        for name, data in {
+            "analogs_table": f"seed_id\trank\tgenerated_smiles\n{key}\t1\tCCN\n",
+            "analogs_smi": f"CCN\t{key}:1\n",
+            "rejected_table": "seed_id\treason\n",
+            "results_json": "{}",
+            "resolved_config_json": "{}",
+        }.items():
+            paths[name] = root / name
+            paths[name].write_text(data)
+        results[key] = Result(
+            key,
+            "annalog",
+            JobStatus.COMPLETED,
+            {"accepted": 1},
+            paths,
+            {
+                "artifact_sha256": {n: file_sha256(path) for n, path in paths.items()},
+                "per_seed": {key: {"accepted": 1, "rounds_used": 1}},
+            },
+        )
+    monkeypatch.setattr(
+        distribution, "load_result_for_job", lambda job: results[job.id]
+    )
+    pooled = distribution.collect(parent, config, children)
+    with pooled.paths["accepted_csv"].open() as stream:
+        assert [row["seed_id"] for row in csv.DictReader(stream)] == ["a", "b"]

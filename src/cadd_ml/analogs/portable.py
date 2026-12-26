@@ -49,8 +49,6 @@ def inspect_input(
     with ExitStack() as stack:
         verify_bundled(resolve_resources(config, stack))
     seeds = load_seeds(config)
-    if any(any(c in seed.seed_id for c in "\t\n\r") for seed in seeds):
-        raise ValueError("Seed IDs must fit a single SMILES field")
     return Item(
         format=value.suffix[1:].lower() if isinstance(value, Path) else "smiles",
         records=tuple(seed.seed_id for seed in seeds),
