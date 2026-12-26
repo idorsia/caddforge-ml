@@ -311,44 +311,7 @@ def inspect_table(name: str, path: Path, index: int, settings: dict) -> Item:
         )
     if name == "model":
         return inspect_model(name, path, index, settings)
-    return inspect_header(name, path, index, settings, explicit=True)
+    from .tables import inspect_header
 
-
-def inspect_header(
-    name: str, path: Path, index: int, settings: dict, *, explicit: bool
-) -> Item:
-    """Validate selected roles with one bounded CSV header read."""
-    import csv
-
-    try:
-        with path.open(encoding="utf-8-sig", newline="") as stream:
-            line = stream.readline(65537)
-        if len(line) > 65536:
-            raise ValueError("CSV header exceeds 65536 characters")
-        header = next(csv.reader([line], strict=True), [])
-    except (OSError, UnicodeError, csv.Error) as error:
-        raise ValueError(f"Cannot read {name} CSV header") from error
-    if not header or len(set(header)) != len(header) or not all(header):
-        raise ValueError("Expected unique CSV column names")
-    features = settings.get("feature_columns") or []
-    if (
-        not isinstance(features, list)
-        or (explicit and not features)
-        or not all(isinstance(column, str) for column in features)
-        or len(set(features)) != len(features)
-    ):
-        raise ValueError("Select distinct feature columns")
-    required = set(features)
-    for key in ("target_column", "id_column", "smiles_column", "time_column"):
-        selected = settings.get(key)
-        if selected and not isinstance(selected, str):
-            raise ValueError(f"Invalid {key}")
-        if selected in features:
-            raise ValueError(
-                "Features must exclude identifiers, SMILES, time and target"
-            )
-        if selected and (key in ("smiles_column", "id_column") or name == "train"):
-            required.add(selected)
-    if missing := required.difference(header):
-        raise ValueError(f"Missing columns {sorted(missing)}")
+    inspect_header(name, path, settings, explicit=True)
     return Item(format="csv", records=(str(index),))

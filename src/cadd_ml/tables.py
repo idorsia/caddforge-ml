@@ -80,3 +80,42 @@ def resolve_task(config: Any, target: Any) -> str:
         if config.classification_thresholds is not None or not is_numeric_dtype(target)
         else "regression"
     )
+
+
+def inspect_header(
+    name: str, path: Path, settings: dict[str, Any], *, explicit: bool
+) -> None:
+    """Validate selected roles with one bounded CSV header read."""
+    import csv
+
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            line = stream.readline(65537)
+        if len(line) > 65536:
+            raise ValueError("CSV header exceeds 65536 characters")
+        header = next(csv.reader([line], strict=True), [])
+    except (OSError, UnicodeError, csv.Error) as error:
+        raise ValueError(f"Cannot read {name} CSV header") from error
+    if not header or len(set(header)) != len(header) or not all(header):
+        raise ValueError("Expected unique CSV column names")
+    features = settings.get("feature_columns") or []
+    if (
+        not isinstance(features, list)
+        or (explicit and not features)
+        or not all(isinstance(column, str) for column in features)
+        or len(set(features)) != len(features)
+    ):
+        raise ValueError("Select distinct feature columns")
+    required = set(features)
+    for key in ("target_column", "id_column", "smiles_column", "time_column"):
+        selected = settings.get(key)
+        if selected and not isinstance(selected, str):
+            raise ValueError(f"Invalid {key}")
+        if selected in features:
+            raise ValueError(
+                "Features must exclude identifiers, SMILES, time and target"
+            )
+        if selected and (key in ("smiles_column", "id_column") or name == "train"):
+            required.add(selected)
+    if missing := required.difference(header):
+        raise ValueError(f"Missing columns {sorted(missing)}")

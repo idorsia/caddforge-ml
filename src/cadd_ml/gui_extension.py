@@ -14,14 +14,14 @@ from .tool import ModelFactoryTool, ModelZooTool, PCATool, SimpleGPTool
 
 def prepare_tables(data: dict[str, Any], *, state_root: Path) -> dict[str, Any]:
     """Validate table roles before the workbench enables review."""
-    from .portable import inspect_header
+    from .tables import inspect_header
 
     for name in ("train", "test", "data"):
         path = data.get(f"{name}_path")
         if path:
             if not isinstance(path, (Path, str)):
                 raise ValueError(f"Invalid {name} CSV path")
-            inspect_header(name, Path(path), 0, data, explicit=False)
+            inspect_header(name, Path(path), data, explicit=False)
     return data
 
 
