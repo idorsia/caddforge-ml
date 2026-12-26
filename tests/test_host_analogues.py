@@ -187,7 +187,6 @@ def test_pooled_workbench_table(tmp_path, monkeypatch):
         id="parent",
         tool_name="annalog",
         run_directory=tmp_path / "parent",
-        metadata={"gui_contract_version": 1},
     )
     children = []
     results = {}

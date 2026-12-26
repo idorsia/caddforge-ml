@@ -139,7 +139,7 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             if context.allocated_runtime:
                 self.config = self._stage_inputs(work.parent / f"inputs-{job.id}")
             metrics, extra, paths, shortfall = self._generate(work, logger, partial_path, partial_sync)
-            if "gui_contract_version" in job.metadata and "host_review" not in job.metadata:
+            if "host_review" not in job.metadata and "shard_index" not in job.metadata:
                 paths["accepted_csv"] = review_table(paths["analogs_table"], self.config.output)
             if "host_review" in job.metadata:
                 model = extra["generator"]

@@ -118,9 +118,9 @@ def collect(job: Job, config: AnnalogConfig, children: list[Job]) -> Result:
             else:
                 _merge_paths(sources, path, reducer)
             paths[key] = path
-        if "gui_contract_version" in job.metadata:
-            from .report import review_table
-            paths["accepted_csv"] = review_table(paths["analogs_table"], settings)
+        # The collector is a distinct job and does not inherit GUI metadata.
+        from .report import review_table
+        paths["accepted_csv"] = review_table(paths["analogs_table"], settings)
         with paths["analogs_table"].open(encoding="utf-8", newline="") as stream:
             scores = [float(row["mpo_score"]) for row in csv.DictReader(stream, delimiter=settings.delimiter)
                       if row.get("mpo_score")]
