@@ -319,18 +319,17 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         mask = np.isfinite(x) & np.isfinite(y)
         x = x[mask]
         y = y[mask]
-        if x.size < 2:
+        if x.size < 2 or np.ptp(x) == 0:
             return {}
         slope, intercept = np.polyfit(x, y, 1)
         y_hat = slope * x + intercept
         ss_res = float(np.sum((y - y_hat) ** 2))
         ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
-        r2_ols = 1.0 - ss_res / ss_tot if ss_tot != 0 else float("nan")
         rmse_ols = float(np.sqrt(np.mean((y - y_hat) ** 2)))
         return {
             "ols_slope": float(slope),
             "ols_intercept": float(intercept),
-            "r2_ols": float(r2_ols),
+            **({"r2_ols": 1.0 - ss_res / ss_tot} if ss_tot > 0 else {}),
             "rmse_ols": float(rmse_ols),
         }
 

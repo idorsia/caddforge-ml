@@ -92,3 +92,26 @@ def test_factory_binned_uncertainty(tmp_path):
     assert ModelFactoryWorkflow._uncertainty_correlation(
         None, table, "classification"
     ) == pytest.approx(1)
+
+
+def test_constant_truth_retains_factory_model(tmp_path):
+    from cadd_ml.model_factory.workflow import ModelFactoryConfig, ModelFactoryWorkflow
+
+    train, test = tmp_path / "train.csv", tmp_path / "test.csv"
+    train.write_text("x,y\n1,3\n2,4\n3,7\n")
+    test.write_text("x,y\n1,0\n2,0\n")
+    cfg = ModelFactoryConfig(
+        train_path=train,
+        test_path=test,
+        target_column="y",
+        model_names=["ridge"],
+        run_directory=tmp_path / "run",
+        registry_path=tmp_path / "jobs.sqlite",
+    )
+    wf = ModelFactoryWorkflow(cfg)
+    res = wf.run(wf.prepare_job())
+    assert res.status.value == "COMPLETED", res.metrics
+    assert res.paths["summary_csv"].is_file()
+    assert res.extra["retained_sha256"]["ridge_model"]
+    test.write_text("y_true,y_pred\n1,4\n2,4\n")
+    assert "r2_ols" not in wf._ols_fit_metrics(test)
