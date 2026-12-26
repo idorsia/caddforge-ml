@@ -40,10 +40,24 @@ def review(config: BaseConfig) -> dict[str, Any]:
                 "rows": {},
                 "warnings": [f"Cannot read {field}. Check the file before submitting."],
             }
+        if field != "test_path" and not config.feature_columns:
+            excluded = set(config.ignore_columns)
+            excluded.update(
+                getattr(config, key, None)
+                for key in (
+                    "id_column",
+                    "target_column",
+                    "smiles_column",
+                    "time_column",
+                )
+            )
+            features = [column for column in header if column not in excluded]
+            rows["Automatic features"] = ", ".join(features)[:2048]
         rows[f"{field} columns"] = ", ".join(header[:64])[:2048]
     for key in (
         "id_column",
         "feature_columns",
+        "ignore_columns",
         "target_column",
         "smiles_column",
         "time_column",

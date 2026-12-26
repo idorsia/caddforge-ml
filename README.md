@@ -110,7 +110,8 @@ caddforge run ml pca --config pca.yaml
 Outputs (under `results/`):
 - `pca_scores.csv`: per-row principal component scores (PC1, PC2, ...).
 - `pca_components.csv`: component loadings.
-- `results.json`: metadata + explained variance ratios.
+- `pca_summary.json` contains feature order, scaling and explained variance ratios.
+- `results.json` holds the CLI job record.
 
 ### Python API
 ```python
@@ -927,3 +928,6 @@ The default Simple GP model location is still `artifacts/simple_gp_model.joblib`
 when its optional path is null. GP latent and observation variances are
 distinct and refer to the fitted target scale after undoing standardization.
 For logged targets use the linear-scale variance columns for original units.
+A row excluded from log fitting is labeled `excluded` in the prediction table.
+The model card records the fitted target separately from the evaluation column.
+Package versions describe the environment writing the card.

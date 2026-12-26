@@ -254,7 +254,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate a run directory and register the job."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -350,7 +350,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         if cfg.train_path is None:
             raise ValueError("train_path is required in train mode.")
-        train_df = read_table(cfg.train_path, cfg.id_column)
+        train_df = read_table(cfg.train_path, cfg.id_column, ignored=cfg.ignore_columns)
         predict_df = read_table(cfg.test_path, cfg.id_column) if cfg.test_path else None
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if predict_df is not None:

@@ -216,7 +216,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Create and register a new simple-GP job with its run directory."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -294,7 +294,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         self, results_dir: Path, log_path: Path, run_logger: logging.Logger
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
-        train_df = read_table(cfg.train_path, cfg.id_column)
+        train_df = read_table(cfg.train_path, cfg.id_column, ignored=cfg.ignore_columns)
         predict_df = read_table(cfg.test_path, cfg.id_column) if cfg.test_path else train_df.copy()
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if cfg.test_path:

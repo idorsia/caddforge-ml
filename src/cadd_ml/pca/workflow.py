@@ -64,7 +64,7 @@ class PCAConfig(TableConfig):  # type: ignore[misc]
     )
     results_filename: str = Field(
         default="results.json",
-        description="Filename (under results/) for PCA summary metrics.",
+        description="Legacy output name. Read PCA metrics from pca_summary.json because the runner owns results.json.",
     )
 
     @field_validator("ignore_columns", mode="before")
@@ -108,7 +108,7 @@ class PCAWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate run directory, persist metadata/config, and register the job."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -174,7 +174,7 @@ class PCAWorkflow(Workflow):  # type: ignore[misc]
 
     def _compute_pca(self, results_dir: Path, run_logger: logging.Logger) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
-        df = read_table(cfg.data_path, cfg.id_column)
+        df = read_table(cfg.data_path, cfg.id_column, ignored=cfg.ignore_columns)
         run_logger.info("Loaded %s rows from %s", len(df), cfg.data_path)
 
         feature_cols = cfg.feature_columns

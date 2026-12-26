@@ -115,3 +115,20 @@ def test_constant_truth_retains_factory_model(tmp_path):
     assert res.extra["retained_sha256"]["ridge_model"]
     test.write_text("y_true,y_pred\n1,4\n2,4\n")
     assert "r2_ols" not in wf._ols_fit_metrics(test)
+
+
+def test_automatic_features(tmp_path):
+    from cadd_ml.gui_extension import prepare_tables, review
+    from cadd_ml.pca.workflow import PCAConfig
+    from cadd_ml.tables import read_table
+
+    table = tmp_path / "table.csv"
+    table.write_text("code,x,z\n001,1,2\n002,2,3\n")
+    with pytest.raises(ValueError, match="cod"):
+        prepare_tables(
+            dict(data_path=table, ignore_columns=["cod"]), state_root=tmp_path
+        )
+    with pytest.raises(ValueError, match="cod"):
+        read_table(table, None, ignored=["cod"])
+    cfg = PCAConfig(data_path=table, ignore_columns=["code"])
+    assert review(cfg)["rows"]["Automatic features"] == "x, z"

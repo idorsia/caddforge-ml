@@ -33,7 +33,11 @@ class TableConfig(BaseConfig):
 
 
 def read_table(
-    path: Path, identifier: str | None, *, chunksize: int | None = None
+    path: Path,
+    identifier: str | None,
+    *,
+    ignored: list[str] | None = None,
+    chunksize: int | None = None,
 ) -> Any:
     """Preserve literal IDs and reject ragged rows before pandas can infer an index."""
     import csv
@@ -44,6 +48,8 @@ def read_table(
         header = next(reader, [])
         if not header or not all(header) or len(set(header)) != len(header):
             raise ValueError("Expected distinct CSV column names")
+        if missing := set(ignored or []).difference(header):
+            raise ValueError(f"Unknown excluded columns {sorted(missing)}")
         if identifier and identifier not in header:
             raise ValueError(f"Missing ID column {identifier}")
         for row in reader:
@@ -107,6 +113,13 @@ def inspect_header(
     ):
         raise ValueError("Select distinct feature columns")
     required = set(features)
+    if name in ("train", "data"):
+        ignored = settings.get("ignore_columns") or []
+        if not isinstance(ignored, list) or not all(
+            isinstance(c, str) for c in ignored
+        ):
+            raise ValueError("Expected a list of excluded columns")
+        required.update(ignored)
     for key in ("target_column", "id_column", "smiles_column", "time_column"):
         selected = settings.get(key)
         if selected and not isinstance(selected, str):

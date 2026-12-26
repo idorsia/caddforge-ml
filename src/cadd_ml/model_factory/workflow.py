@@ -112,7 +112,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate the factory job, persist metadata, and register it."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -184,7 +184,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         model_list = cfg.model_names
         if not model_list:
-            resolved = resolve_task(cfg, read_table(cfg.train_path, cfg.id_column)[cfg.target_column])
+            resolved = resolve_task(cfg, read_table(cfg.train_path, cfg.id_column, ignored=cfg.ignore_columns)[cfg.target_column])
             model_list = [m for m, (task, *_rest) in MODEL_REGISTRY.items() if task in {resolved, "both"}]
 
         summaries: list[ModelSummary] = []
