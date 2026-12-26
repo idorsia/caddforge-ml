@@ -31,7 +31,8 @@ from caddforge.core.filesystem import file_sha256
 from caddforge.core.reporting import reported_workflow, report_stage
 from caddforge.core.runtime_context import RuntimeContext
 
-from caddforge.config import BaseConfig
+from ..model_io import load_model, reviewed_digest, write_card
+from ..tables import TableConfig, read_table, resolve_task
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
 from caddforge.core.result import Result
@@ -57,7 +58,7 @@ MODEL_REGISTRY = {
 }
 
 
-class ModelZooConfig(BaseConfig):  # type: ignore[misc]
+class ModelZooConfig(TableConfig):  # type: ignore[misc]
     """Configuration for the model zoo workflow."""
 
     train_path: Path | None = None
@@ -157,6 +158,7 @@ class FittedModelBundle:
     y_mean: float | None
     y_std: float | None
     target_transform: Literal["none", "log", "log1p"]
+    target_column: str | None = None
     positive_class: int | None = None
     decision_threshold: float | None = None
 
@@ -188,8 +190,10 @@ class RegressionAggregator:
         rmse = np.sqrt(self.ss_res / self.n)
         mean_y = self.sum_y / self.n
         ss_tot = self.sum_y2 - self.n * (mean_y**2)
-        r2 = 1.0 - self.ss_res / ss_tot if ss_tot > 0 else float("nan")
-        return {"mae": float(mae), "rmse": float(rmse), "r2": float(r2)}
+        values = {"mae": float(mae), "rmse": float(rmse)}
+        if ss_tot > 0:
+            values["r2"] = float(1.0 - self.ss_res / ss_tot)
+        return values
 
 
 @dataclass
@@ -250,7 +254,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate a run directory and register the job."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -284,9 +288,10 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         report_stage("Predict" if self.config.mode == "predict" else "Train and evaluate")
         try:
             if self.config.mode == "predict":
-                metrics_out, extra, paths = self._predict_only(results_dir, artifacts_dir, log_path, run_logger)
+                metrics_out, extra, paths = self._predict_only(reviewed_digest(job), results_dir, artifacts_dir, log_path, run_logger)
             else:
                 metrics_out, extra, paths = self._fit_and_predict(results_dir, artifacts_dir, log_path, run_logger)
+            extra.setdefault("retained_sha256", {})["predictions_csv"] = file_sha256(paths["predictions_csv"])
             status = JobStatus.COMPLETED
         except Exception as exc:  # pragma: no cover - defensive logging
             run_logger.exception("Model Zoo run failed")
@@ -345,35 +350,18 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         if cfg.train_path is None:
             raise ValueError("train_path is required in train mode.")
-        train_df = pd.read_csv(cfg.train_path)
-        predict_df = pd.read_csv(cfg.test_path) if cfg.test_path else None
+        train_df = read_table(cfg.train_path, cfg.id_column, ignored=cfg.ignore_columns)
+        predict_df = read_table(cfg.test_path, cfg.id_column) if cfg.test_path else None
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if predict_df is not None:
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
 
         feature_cols = cfg.feature_columns or [
-            c for c in train_df.columns if c not in {cfg.target_column, cfg.smiles_column} | set(cfg.ignore_columns)
+            c for c in train_df.columns if c not in {cfg.target_column, cfg.smiles_column, cfg.id_column, cfg.time_column} | set(cfg.ignore_columns)
         ]
 
-        target_series = train_df[cfg.target_column]
-        is_numeric_target = pd.api.types.is_numeric_dtype(target_series)
-
-        thresholds = cfg.classification_thresholds
-        if thresholds is not None:
-            thresholds = sorted(thresholds)
-
-        if cfg.task:
-            task = cfg.task
-            if task == "regression" and thresholds:
-                raise ValueError("classification_thresholds provided but task='regression'; remove thresholds or set task='classification'.")
-            if task == "regression" and not is_numeric_target:
-                raise ValueError("Non-numeric target detected but task='regression' was requested.")
-        else:
-            if thresholds is not None:
-                task = "classification"
-            else:
-                task = "regression" if is_numeric_target else "classification"
-
+        task = resolve_task(cfg, train_df[cfg.target_column])
+        thresholds = sorted(cfg.classification_thresholds) if cfg.classification_thresholds is not None else None
         run_logger.info("Task resolved as %s", task)
 
         X = self._build_feature_matrix(
@@ -402,6 +390,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                     X = X[keep]
                     y = y[keep]
                     y_raw = y_raw[keep]
+                    train_df = train_df.loc[keep]
                     run_logger.info(
                         "Dropped %s invalid targets (%s) before %s transform.",
                         int(np.sum(invalid_mask)),
@@ -411,12 +400,6 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 else:
                     raise ValueError(f"target_transform='{cfg.target_transform}' has invalid targets ({invalid_label}).")
             y = self._apply_target_transform(y, cfg.target_transform)
-        if task == "regression" and cfg.standardize_targets:
-            y_mean = float(np.mean(y))
-            y_std = float(np.std(y))
-            if y_std > 0:
-                y = (y - y_mean) / y_std
-
         if thresholds is not None and task == "classification":
             y = np.digitize(y_raw, thresholds)
 
@@ -444,7 +427,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                     random_state=cfg.random_state,
                     stratify=stratify,
                 )
-            predict_df = train_df.iloc[test_idx].reset_index(drop=True)
+            predict_df = train_df.iloc[test_idx]
             split_train_ids = train_df.iloc[train_idx].reset_index(drop=True)
             split_label = True
         else:
@@ -459,6 +442,12 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 cfg.fp_use_chirality,
             )
             split_label = False
+
+        if task == "regression" and cfg.standardize_targets:
+            y_mean = float(np.mean(y_train))
+            y_std = float(np.std(y_train))
+            if y_std > 0:
+                y_train = (y_train - y_mean) / y_std
 
         pipeline = self._build_pipeline(task, cfg.model_name, cfg.model_params)
         pipeline.fit(X_train, y_train)
@@ -481,6 +470,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 pos_class = int(np.max(unique_classes))
 
         bundle = FittedModelBundle(
+            target_column=cfg.target_column,
             pipeline=pipeline,
             task=task,
             model_name=cfg.model_name,
@@ -538,6 +528,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             "metrics_json": metrics_path,
             "results_json": results_path,
             "model_artifact": model_path,
+            "model_card": write_card(results_dir, bundle, file_sha256(model_path), cfg.target_column),
             "log": log_path,
         }
         extra = {
@@ -546,6 +537,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             "target_column": cfg.target_column,
             "model": cfg.model_name,
             "task": task,
+            "positive_class": pos_class,
+            "class_count": len(np.unique(y_train)) if task == "classification" else 0,
         }
         return metrics_out, extra, paths
 
@@ -559,7 +552,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
     ) -> tuple[dict[str, Any], int]:
         """Stream prediction in chunks to reduce memory usage on large CSVs."""
         chunk_size = cfg.predict_chunk_rows or 50000
-        reader = pd.read_csv(cfg.test_path, chunksize=chunk_size)
+        reader = read_table(cfg.test_path, cfg.id_column, chunksize=chunk_size)
         header_written = False
         total_rows = 0
         regression_agg: RegressionAggregator | None = None
@@ -630,12 +623,12 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         return metrics_out, total_rows
 
     def _predict_only(
-        self, results_dir: Path, artifacts_dir: Path, log_path: Path, run_logger: logging.Logger
+        self, expected: str | None, results_dir: Path, artifacts_dir: Path, log_path: Path, run_logger: logging.Logger
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
         if cfg.test_path is None:
             raise ValueError("test_path is required in predict mode.")
-        bundle = self._load_model_bundle(cfg, results_dir, artifacts_dir)
+        bundle = self._load_model_bundle(expected, cfg, results_dir, artifacts_dir)
         feature_cols = bundle.feature_columns
 
         predictions_path = results_dir / cfg.predictions_filename
@@ -652,7 +645,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 run_logger,
             )
         else:
-            predict_df = pd.read_csv(cfg.test_path)
+            predict_df = read_table(cfg.test_path, cfg.id_column)
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
             X_test = self._build_feature_matrix(
                 predict_df,
@@ -696,7 +689,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             "predictions_csv": predictions_path,
             "metrics_json": metrics_path,
             "results_json": results_path,
-            "model_artifact": model_artifact_path,
+            "model_card": write_card(results_dir, bundle, expected or file_sha256(model_artifact_path), cfg.target_column),
+            **({"model_artifact": model_artifact_path} if expected is None else {}),
             "log": log_path,
         }
         extra = {
@@ -734,7 +728,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         else:
             ids = predict_df.index.to_numpy()
 
-        preds = pd.DataFrame({"id": ids, "split": "test" if has_split else "predict"})
+        preds = pd.DataFrame({"id": ids, "source_row": predict_df.index.to_numpy() + 1, "split": "test" if has_split else "predict"})
         if bundle.smiles_column and bundle.smiles_column in predict_df.columns:
             preds["smiles"] = predict_df[bundle.smiles_column].astype(str).to_numpy()
         y_true_used = None
@@ -799,7 +793,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                     {
                         "mae": float(metrics.mean_absolute_error(y_true, y_pred)),
                         "rmse": float(np.sqrt(metrics.mean_squared_error(y_true, y_pred))),
-                        "r2": float(metrics.r2_score(y_true, y_pred)),
+                        **({"r2": float(metrics.r2_score(y_true, y_pred))} if len(y_true) > 1 and np.ptp(y_true) else {}),
                     }
                 )
         else:
@@ -885,11 +879,11 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             return results_dir.parent / model_path
         return artifacts_dir / model_path
 
-    def _load_model_bundle(self, cfg: ModelZooConfig, results_dir: Path, artifacts_dir: Path) -> FittedModelBundle:
+    def _load_model_bundle(self, expected: str | None, cfg: ModelZooConfig, results_dir: Path, artifacts_dir: Path) -> FittedModelBundle:
         model_path = self._resolve_model_path(cfg.model_path, results_dir, artifacts_dir)
         if not model_path.exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
-        bundle = joblib.load(model_path)
+        bundle = load_model(model_path, expected)
         if not isinstance(bundle, FittedModelBundle):
             raise ValueError("Loaded model is not a FittedModelBundle.")
         if not hasattr(bundle, "positive_class"):
@@ -899,6 +893,10 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         if not hasattr(bundle, "target_transform"):
             # Backward compatibility with legacy bundles that stored log_targets.
             bundle.target_transform = "log" if getattr(bundle, "log_targets", False) else "none"
+        if expected and getattr(bundle, "target_column", None) != cfg.target_column:
+            raise ValueError("Target does not match fitted model")
+        if expected and (cfg.feature_columns != bundle.feature_columns or cfg.smiles_column != bundle.smiles_column):
+            raise ValueError("Reviewed feature columns differ from the fitted model")
         return bundle
 
     def _default_run_directory(self, job_id: str) -> Path:

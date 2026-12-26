@@ -1,17 +1,8 @@
 from pathlib import Path
-import sys
 import json
 
 import pandas as pd
 import pytest
-
-# Allow running tests without installing packages in editable mode.
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-CORE_SRC = ROOT.parent / "caddforge-core" / "src"
-for path in (SRC, CORE_SRC):
-    if path.exists():
-        sys.path.insert(0, str(path))
 
 from cadd_ml import SimpleGPConfig, SimpleGPWorkflow
 from caddforge.core.job import JobStatus
@@ -160,5 +151,9 @@ def test_log_targets_drops_non_positive(tmp_path: Path):
     assert result.metrics["train_samples"] == 2
     preds = pd.read_csv(result.paths["predictions_csv"])
     assert "gp_mean" in preds and len(preds) == len(train_df)  # predictions cover all input rows
+    assert preds["split"].tolist() == ["train", "excluded", "train"]
+    assert preds["source_row"].tolist() == [1, 2, 3]
+    with pytest.raises(ValueError, match="finite values"):
+        workflow._build_feature_matrix(pd.DataFrame({"f1": [float("nan")]}), ["f1"])
     # ensure variance column present
     assert "gp_variance" in preds

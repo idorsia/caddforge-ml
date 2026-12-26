@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import json
-import hashlib
-from tempfile import SpooledTemporaryFile
+from ..model_io import load_model
 import math
 from numbers import Real
 from pathlib import Path
@@ -22,17 +21,7 @@ def read_classifier(
     path: Path, expected: str | None = None
 ) -> tuple[FittedModelBundle, list[int]]:
     """Read only trusted training artifacts, preserving fitted probability order."""
-    # Hash and load the same private bytes, including when the original is replaced.
-    digest = hashlib.sha256()
-    with SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
-        with path.open("rb") as source:
-            while chunk := source.read(1024 * 1024):
-                digest.update(chunk)
-                snapshot.write(chunk)
-        if expected is not None and digest.hexdigest() != expected:
-            raise ValueError("Classifier changed since review")
-        snapshot.seek(0)
-        bundle = joblib.load(snapshot)
+    bundle = load_model(path, expected)
     if not isinstance(bundle, FittedModelBundle) or bundle.task != "classification":
         raise ValueError("Expected a fitted Model Zoo classifier")
     labels = list(getattr(bundle.pipeline, "classes_", ()))

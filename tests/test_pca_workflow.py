@@ -1,16 +1,8 @@
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-CORE_SRC = ROOT.parent / "caddforge-core" / "src"
-for path in (SRC, CORE_SRC):
-    if path.exists():
-        sys.path.insert(0, str(path))
 
 from cadd_ml.pca.workflow import PCAConfig, PCAWorkflow
 from caddforge.core.job import JobStatus
@@ -54,3 +46,16 @@ def test_pca_workflow_creates_outputs(tmp_path: Path) -> None:
     ratio_sum = float(sum(results["explained_variance_ratio"]))
     assert np.isclose(ratio_sum, 1.0)
     assert results["n_components"] == 2
+
+
+def test_default_job_paths_are_unambiguous(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    table = tmp_path / "data.csv"
+    table.write_text("id,x,y\n001,1,2\nNA,3,4\n003,5,6\n")
+    wf = PCAWorkflow(PCAConfig(data_path=table, id_column="id", registry_path=tmp_path / "jobs.sqlite"))
+    job = wf.prepare_job()
+    result = wf.run(job)
+    assert job.run_directory.is_absolute()
+    scores = result.paths["scores_csv"]
+    assert scores.is_absolute() and scores.is_relative_to(job.run_directory)
+    assert pd.read_csv(scores, keep_default_na=False, dtype=str).id.tolist() == ["001", "NA", "003"]

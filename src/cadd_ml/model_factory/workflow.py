@@ -13,7 +13,11 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
-from caddforge.config import BaseConfig
+from caddforge.core.execution import default_run_directory
+from caddforge.core.reporting import reported_workflow, report_stage
+from caddforge.core.runtime_context import RuntimeContext
+from caddforge.core.filesystem import copy_verified, file_sha256
+from ..tables import TableConfig, read_table, resolve_task
 from pydantic import Field, model_validator
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
@@ -25,7 +29,7 @@ from ..model_zoo.workflow import ModelZooConfig, ModelZooWorkflow, MODEL_REGISTR
 logger = logging.getLogger(__name__)
 
 
-class ModelFactoryConfig(BaseConfig):  # type: ignore[misc]
+class ModelFactoryConfig(TableConfig):  # type: ignore[misc]
     """Configuration for fitting multiple models in one run."""
 
     train_path: Path
@@ -74,6 +78,8 @@ class ModelFactoryConfig(BaseConfig):  # type: ignore[misc]
     @model_validator(mode="after")
     def _validate_models(self) -> "ModelFactoryConfig":
         if self.model_names:
+            if len(self.model_names) != len(set(self.model_names)):
+                raise ValueError("Model names must be unique")
             unknown = [m for m in self.model_names if m not in MODEL_REGISTRY]
             if unknown:
                 raise ValueError(f"Unknown model_names {unknown}. Known: {sorted(MODEL_REGISTRY)}")
@@ -106,7 +112,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate the factory job, persist metadata, and register it."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -119,7 +125,8 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         record_job(job, registry_path=self.config.registry_path)
         return job
 
-    def run(self, job: Job) -> Result:
+    @reported_workflow(__name__)
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         """Execute the per-model zoo runs and collate summary artifacts."""
         run_dir = job.run_directory or self._default_run_directory(job.id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -136,9 +143,10 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         job.started_at = started_at
         update_status(job.id, JobStatus.RUNNING, started_at=started_at, registry_path=self.config.registry_path)
 
+        report_stage("Model evaluation")
         try:
             metrics_out, extra, paths = self._run_models(run_dir, results_dir, artifacts_dir, run_logger, log_path)
-            status = JobStatus.COMPLETED
+            status = JobStatus.FAILED if metrics_out["models_failed"] else JobStatus.COMPLETED
         except Exception as exc:  # pragma: no cover
             run_logger.exception("Model Factory run failed")
             status = JobStatus.FAILED
@@ -176,10 +184,12 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         model_list = cfg.model_names
         if not model_list:
-            model_list = [m for m, (task, *_rest) in MODEL_REGISTRY.items() if task in {cfg.task, "both", None} or cfg.task is None]
+            resolved = resolve_task(cfg, read_table(cfg.train_path, cfg.id_column, ignored=cfg.ignore_columns)[cfg.target_column])
+            model_list = [m for m, (task, *_rest) in MODEL_REGISTRY.items() if task in {resolved, "both"}]
 
         summaries: list[ModelSummary] = []
         for model_name in model_list:
+            report_stage(f"Evaluate {model_name}")
             run_logger.info("Running model %s", model_name)
             model_dir = run_dir / model_name
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -221,39 +231,34 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             res = mz_workflow.run(mz_job)
             if res.status != JobStatus.COMPLETED:
                 run_logger.info("Model %s failed: %s", model_name, res.metrics)
-                summaries.append(ModelSummary(model=model_name, metrics=res.metrics, paths={}, uncertainty_correlation=None, task=cfg.task or "unknown"))
+                summaries.append(ModelSummary(model=model_name, metrics=res.metrics, paths={}, uncertainty_correlation=None, task=cfg.task or "unknown", confusion_matrix=None))
                 continue
             preds_path = res.paths.get("predictions_csv")
             corr = None
             if preds_path:
-                corr = self._uncertainty_correlation(preds_path, task=cfg.task)
+                corr = self._uncertainty_correlation(preds_path, task=res.extra["task"])
             ols_metrics: dict[str, float] = {}
-            if cfg.task == "regression" and preds_path:
+            if res.extra["task"] == "regression" and preds_path:
                 ols_metrics = self._ols_fit_metrics(preds_path)
             confusion = None
-            if cfg.task == "classification":
+            if res.extra["task"] == "classification" and res.extra["class_count"] == 2:
                 confusion = self._maybe_confusion_matrix(
                     preds_path,
                     cfg.classification_thresholds,
-                    cfg.positive_class,
+                    res.extra["positive_class"],
                 )
             # pool artifacts into main artifacts dir
             model_artifact_path = res.paths.get("model_artifact")
             if model_artifact_path:
-                try:
-                    import shutil
-
-                    dest = artifacts_dir / f"{model_name}_model.joblib"
-                    shutil.copy2(model_artifact_path, dest)
-                except Exception:
-                    run_logger.info("Failed to pool artifact for %s", model_name)
+                dest = artifacts_dir / f"{model_name}_model.joblib"
+                copy_verified(model_artifact_path, dest)
             summaries.append(
                 ModelSummary(
                     model=model_name,
                     metrics={**res.metrics, **ols_metrics},
                     paths={k: str(v) for k, v in res.paths.items()},
                     uncertainty_correlation=corr,
-                    task=cfg.task or "unknown",
+                    task=res.extra["task"],
                     confusion_matrix=confusion,
                 )
             )
@@ -278,6 +283,19 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             "summary_json": summary_json,
             "log": log_path,
         }
+        extra["retained_sha256"] = {}
+        for summary in summaries:
+            if summary.paths:
+                model = artifacts_dir / f"{summary.model}_model.joblib"
+                key = f"{summary.model}_model"
+                paths[key] = model
+                extra["retained_sha256"][key] = file_sha256(model)
+                paths[f"{summary.model}_card"] = Path(summary.paths["model_card"])
+                predictions = f"{summary.model}_predictions"
+                paths[predictions] = Path(summary.paths["predictions_csv"])
+                extra["retained_sha256"][predictions] = file_sha256(paths[predictions])
+        metrics_out["models_succeeded"] = sum(bool(m.paths) for m in summaries)
+        metrics_out["models_failed"] = len(summaries) - metrics_out["models_succeeded"]
         return metrics_out, extra, paths
 
     def _ols_fit_metrics(self, predictions_csv: Path) -> dict[str, float]:
@@ -301,18 +319,17 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         mask = np.isfinite(x) & np.isfinite(y)
         x = x[mask]
         y = y[mask]
-        if x.size < 2:
+        if x.size < 2 or np.ptp(x) == 0:
             return {}
         slope, intercept = np.polyfit(x, y, 1)
         y_hat = slope * x + intercept
         ss_res = float(np.sum((y - y_hat) ** 2))
         ss_tot = float(np.sum((y - float(np.mean(y))) ** 2))
-        r2_ols = 1.0 - ss_res / ss_tot if ss_tot != 0 else float("nan")
         rmse_ols = float(np.sqrt(np.mean((y - y_hat) ** 2)))
         return {
             "ols_slope": float(slope),
             "ols_intercept": float(intercept),
-            "r2_ols": float(r2_ols),
+            **({"r2_ols": 1.0 - ss_res / ss_tot} if ss_tot > 0 else {}),
             "rmse_ols": float(rmse_ols),
         }
 
@@ -324,7 +341,9 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         if task == "classification" or ("proba_0" in preds.columns or "entropy" in preds.columns):
             if "y_true" not in preds or "y_pred" not in preds:
                 return None
-            error = (preds["y_true"] != preds["y_pred"]).astype(float)
+            error = (preds.get("y_true_class", preds["y_true"]) != preds["y_pred"]).astype(float)
+            if not np.std(error) > 0:
+                return None
             if "entropy" in preds:
                 entropy = preds["entropy"].to_numpy()
                 if np.std(entropy) > 0:
@@ -334,6 +353,8 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             if "y_true" not in preds or "y_pred" not in preds:
                 return None
             abs_err = np.abs(preds["y_true"].to_numpy() - preds["y_pred"].to_numpy())
+            if not np.std(abs_err) > 0:
+                return None
             if "y_std" in preds and np.std(preds["y_std"]) > 0:
                 return float(np.corrcoef(preds["y_std"], abs_err)[0, 1])
             if "gp_std" in preds and np.std(preds["gp_std"]) > 0:
@@ -382,8 +403,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
     def _default_run_directory(self, job_id: str) -> Path:
         if self.config.run_directory:
             return Path(self.config.run_directory)
-        date_folder = datetime.now().astimezone().date().isoformat()
-        return Path("runs") / date_folder / job_id
+        return default_run_directory("runs", job_id)
 
     def _write_config(self, path: Path) -> None:
         data = self.config.model_dump()

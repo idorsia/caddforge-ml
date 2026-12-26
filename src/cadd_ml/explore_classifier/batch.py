@@ -11,6 +11,7 @@ from caddforge.core.filesystem import file_sha256
 from caddforge.core.reporting import report_stage, reported_workflow
 from caddforge.core.runtime_context import RuntimeContext
 
+from ..model_io import reviewed_digest
 from .derivative import save_derivative
 
 
@@ -49,17 +50,12 @@ class ThresholdWorkflow(Workflow):
     @reported_workflow(__name__)
     def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         report_stage("Verify and save classifier")
-        expected = None
-        if "host_review" in job.metadata:
-            (expected,) = job.metadata["host_input_sha256"]["model"]
-            if not expected:
-                raise ValueError("Missing reviewed model digest")
         directory = save_derivative(
             self.config.model_path,
             Path(job.run_directory) / "derivatives",
             self.config.threshold,
             self.config.positive_class,
-            expected=expected,
+            expected=reviewed_digest(job),
         )
         model = directory / "model.joblib"
         return Result(
