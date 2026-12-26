@@ -1,6 +1,8 @@
 """Standalone Streamlit classifier review."""
 
 import json
+from io import BytesIO
+from hashlib import sha256
 from pathlib import Path
 import numpy as np
 import pandas as pd
@@ -10,6 +12,7 @@ from sklearn import metrics
 
 from cadd_ml.explore_classifier.derivative import (
     positive_probabilities,
+    threshold_metrics,
     read_classifier,
     save_derivative,
 )
@@ -34,13 +37,21 @@ if not preds_path.exists():
     st.error(f"Predictions file not found: {preds_path}")
     st.stop()
 
-df = pd.read_csv(preds_path)
+data = preds_path.read_bytes()
+if sha256(data).hexdigest() != selected["predictions_sha256"]:
+    st.error("Predictions changed since review. Start a new session.")
+    st.stop()
+df = pd.read_csv(BytesIO(data))
 target_col = "y_true_class" if "y_true_class" in df.columns else "y_true"
 if target_col not in df.columns:
     st.error("y_true/y_true_class missing; cannot compute metrics.")
     st.stop()
 
-bundle, labels = read_classifier(artifact_path)
+try:
+    bundle, labels = read_classifier(artifact_path, selected["sha256"])
+except (ValueError, OSError) as error:
+    st.error(str(error))
+    st.stop()
 if set(df[target_col]) != set(labels):
     st.error("Evaluation requires both fitted labels and no unknown classes.")
     st.stop()
@@ -50,6 +61,9 @@ if positive is None:
     positive = getattr(bundle, "positive_class", None)
 if positive is None:
     positive = labels[1]
+if positive not in labels:
+    st.error(f"Positive class must be one of {labels}.")
+    st.stop()
 st.sidebar.header("Controls")
 pos_class = st.sidebar.selectbox(
     "Positive class",
@@ -88,15 +102,9 @@ with col_cm:
     )
     st.table(cm_df)
 
-accuracy = (tp + tn) / total
-precision = tp / max(tp + fp, 1)
-recall = tp / max(tp + fn, 1)
-specificity = tn / max(tn + fp, 1)
-npv = tn / max(tn + fn, 1)
-f1 = 2 * tp / (2 * tp + fp + fn)
-bal_acc = 0.5 * (recall + specificity)
-mcc_den = np.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
-mcc = ((tp * tn) - (fp * fn)) / mcc_den if mcc_den > 0 else 0.0
+actual = y_true.to_numpy(dtype=bool)
+scores = proba_pos.to_numpy()
+values = threshold_metrics(actual, scores, threshold)
 try:
     roc_auc = metrics.roc_auc_score(y_true, proba_pos)
 except Exception:
@@ -106,30 +114,13 @@ try:
 except Exception:
     pr_auc = None
 
-metrics_info = [
-    ("accuracy", "Overall fraction of correct predictions.", accuracy),
-    (
-        "precision",
-        "TP / (TP+FP): how often predicted positives are correct.",
-        precision,
-    ),
-    ("recall", "TP / (TP+FN): how many actual positives are found.", recall),
-    ("specificity", "TN / (TN+FP): how many actual negatives are found.", specificity),
-    (
-        "npv",
-        "TN / (TN+FN): among predicted negatives, fraction that are truly negative.",
-        npv,
-    ),
-    ("f1", "Harmonic mean of precision and recall.", f1),
-    ("balanced_accuracy", "Average of recall and specificity.", bal_acc),
-    ("mcc", "Matthews correlation coefficient (-1 to 1).", mcc),
-]
+metrics_info = [(name, name.replace("_", " "), value) for name, value in values.items()]
 with col_metrics:
     st.subheader("Metrics")
     rows_html = "".join(
         [
             f"<tr><td title='{tip}'>{name}</td><td>{val:.4f}</td></tr>"
-            if val is not None
+            if np.isfinite(val)
             else f"<tr><td title='{tip}'>{name}</td><td>n/a</td></tr>"
             for name, tip, val in metrics_info
         ]
@@ -157,59 +148,13 @@ st.subheader("Metrics vs threshold")
 st.caption(
     "Select metrics to see how they move as the decision threshold changes (step 0.01)."
 )
-threshold_points = np.arange(0.0, 1.0001, 0.01)
-curve_rows = []
-for thr in threshold_points:
-    y_pred_thr = (proba_pos >= thr).astype(int)
-    tp_t = int(((y_true == 1) & (y_pred_thr == 1)).sum())
-    tn_t = int(((y_true == 0) & (y_pred_thr == 0)).sum())
-    fp_t = int(((y_true == 0) & (y_pred_thr == 1)).sum())
-    fn_t = int(((y_true == 1) & (y_pred_thr == 0)).sum())
-    total_t = max(len(y_true), 1)
-    accuracy_t = (tp_t + tn_t) / total_t if total_t else np.nan
-    precision_t = tp_t / (tp_t + fp_t) if (tp_t + fp_t) > 0 else np.nan
-    recall_t = tp_t / (tp_t + fn_t) if (tp_t + fn_t) > 0 else np.nan
-    specificity_t = tn_t / (tn_t + fp_t) if (tn_t + fp_t) > 0 else np.nan
-    npv_t = tn_t / (tn_t + fn_t) if (tn_t + fn_t) > 0 else np.nan
-    f1_t = (
-        (2 * precision_t * recall_t / (precision_t + recall_t))
-        if (
-            precision_t is not None
-            and recall_t is not None
-            and (precision_t + recall_t) > 0
-        )
-        else np.nan
-    )
-    bal_acc_t = 0.5 * (
-        (recall_t if recall_t is not None else 0)
-        + (specificity_t if specificity_t is not None else 0)
-    )
-    mcc_den_t = np.sqrt((tp_t + fp_t) * (tp_t + fn_t) * (tn_t + fp_t) * (tn_t + fn_t))
-    mcc_t = ((tp_t * tn_t) - (fp_t * fn_t)) / mcc_den_t if mcc_den_t > 0 else np.nan
-    curve_rows.append(
-        {
-            "threshold": thr,
-            "accuracy": accuracy_t,
-            "precision": precision_t,
-            "recall": recall_t,
-            "specificity": specificity_t,
-            "npv": npv_t,
-            "f1": f1_t,
-            "balanced_accuracy": bal_acc_t,
-            "mcc": mcc_t,
-        }
-    )
-curve_df = pd.DataFrame(curve_rows)
-available_metrics = [
-    "accuracy",
-    "precision",
-    "recall",
-    "specificity",
-    "npv",
-    "f1",
-    "balanced_accuracy",
-    "mcc",
-]
+curve_df = pd.DataFrame(
+    [
+        {"threshold": point, **threshold_metrics(actual, scores, point)}
+        for point in np.arange(101) / 100
+    ]
+)
+available_metrics = list(values)
 selected_metrics = st.multiselect(
     "Metrics to plot",
     available_metrics,
@@ -248,7 +193,7 @@ with col1:
     try:
         prec, rec, _ = metrics.precision_recall_curve(y_true, proba_pos)
         pr_title = (
-            f"Precision-Recall (AUC={pr_auc:.3f})"
+            f"Precision-Recall (AP={pr_auc:.3f})"
             if pr_auc is not None
             else "Precision-Recall"
         )
@@ -276,6 +221,7 @@ if st.button("Save threshold"):
             threshold,
             pos_class,
             expected=selected["sha256"],
+            predictions=(preds_path, selected["predictions_sha256"]),
         )
     except Exception as error:
         st.error(f"Could not save a new classifier version. {error}")

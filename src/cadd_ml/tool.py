@@ -160,9 +160,10 @@ class ThresholdTool(ToolPlugin):
 
 
 if find_spec("caddforge.host") is not None:
-    from caddforge import host
 
-    if hasattr(host, "RetainedSource"):
+    from importlib import import_module
+
+    if hasattr(import_module("caddforge.host.catalog"), "host_outputs"):
         from .portable import configure
 
         configure(ExploreClassifierTool, ThresholdTool, ModelZooTool)

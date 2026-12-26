@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+from tempfile import SpooledTemporaryFile
 import math
 from numbers import Real
 from pathlib import Path
@@ -16,9 +18,21 @@ from caddforge.core.filesystem import file_sha256
 from ..model_zoo.workflow import FittedModelBundle
 
 
-def read_classifier(path: Path) -> tuple[FittedModelBundle, list[int]]:
+def read_classifier(
+    path: Path, expected: str | None = None
+) -> tuple[FittedModelBundle, list[int]]:
     """Read only trusted training artifacts, preserving fitted probability order."""
-    bundle = joblib.load(path)
+    # Hash and load the same private bytes, including when the original is replaced.
+    digest = hashlib.sha256()
+    with SpooledTemporaryFile(max_size=8 * 1024 * 1024) as snapshot:
+        with path.open("rb") as source:
+            while chunk := source.read(1024 * 1024):
+                digest.update(chunk)
+                snapshot.write(chunk)
+        if expected is not None and digest.hexdigest() != expected:
+            raise ValueError("Classifier changed since review")
+        snapshot.seek(0)
+        bundle = joblib.load(snapshot)
     if not isinstance(bundle, FittedModelBundle) or bundle.task != "classification":
         raise ValueError("Expected a fitted Model Zoo classifier")
     labels = list(getattr(bundle.pipeline, "classes_", ()))
@@ -58,6 +72,7 @@ def save_derivative(
     positive: int | None,
     *,
     expected: str | None = None,
+    predictions: tuple[Path, str] | None = None,
 ) -> Path:
     """Atomically publish a new version and provenance, leaving the source untouched."""
     if not math.isfinite(threshold) or not 0 <= threshold <= 1:
@@ -65,7 +80,7 @@ def save_derivative(
     digest = file_sha256(source)
     if expected is not None and digest != expected:
         raise ValueError("Classifier changed since review")
-    bundle, labels = read_classifier(source)
+    bundle, labels = read_classifier(source, digest)
     old_positive = getattr(bundle, "positive_class", None)
     if positive is None:
         positive = labels[1] if old_positive is None else int(old_positive)
@@ -83,6 +98,10 @@ def save_derivative(
         previous_threshold=getattr(bundle, "decision_threshold", None),
         previous_positive_class=None if old_positive is None else int(old_positive),
     )
+    if predictions:
+        if file_sha256(predictions[0]) != predictions[1]:
+            raise ValueError("Predictions changed since review")
+        provenance["predictions_sha256"] = predictions[1]
     bundle.positive_class = positive
     bundle.decision_threshold = threshold
     root.mkdir(parents=True, exist_ok=True)
@@ -104,3 +123,27 @@ def save_derivative(
             json.dumps(provenance, allow_nan=False, indent=2)
         )
         return directory.rename(root / version)
+
+
+def threshold_metrics(
+    actual: np.ndarray, probability: np.ndarray, threshold: float
+) -> dict[str, float]:
+    """Compute binary metrics for a sample containing both labels."""
+    chosen = probability >= threshold
+    tp = int(np.sum(actual & chosen))
+    tn = int(np.sum(~actual & ~chosen))
+    fp = int(np.sum(~actual & chosen))
+    fn = int(np.sum(actual & ~chosen))
+    denominator = math.sqrt((tp + fp) * (tp + fn) * (tn + fp) * (tn + fn))
+    recall = tp / (tp + fn)
+    specificity = tn / (tn + fp)
+    return dict(
+        accuracy=(tp + tn) / len(actual),
+        precision=tp / (tp + fp) if tp + fp else math.nan,
+        recall=recall,
+        specificity=specificity,
+        npv=tn / (tn + fn) if tn + fn else math.nan,
+        f1=2 * tp / (2 * tp + fp + fn),
+        balanced_accuracy=(recall + specificity) / 2,
+        mcc=(tp * tn - fp * fn) / denominator if denominator else math.nan,
+    )

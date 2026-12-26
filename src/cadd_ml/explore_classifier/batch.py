@@ -48,11 +48,17 @@ class ThresholdWorkflow(Workflow):
     @reported_workflow(__name__)
     def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         report_stage("Verify and save classifier")
+        expected = None
+        if "host_review" in job.metadata:
+            (expected,) = job.metadata["host_input_sha256"]["model"]
+            if not expected:
+                raise ValueError("Missing reviewed model digest")
         directory = save_derivative(
             self.config.model_path,
             Path(job.run_directory) / "derivatives",
             self.config.threshold,
             self.config.positive_class,
+            expected=expected,
         )
         model = directory / "model.joblib"
         return Result(

@@ -484,6 +484,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             unique_classes = np.unique(y_train)
             if cfg.positive_class is not None:
                 pos_class = int(cfg.positive_class)
+                if pos_class not in unique_classes:
+                    raise ValueError("Positive class must be a fitted label")
             elif 1 in unique_classes:
                 pos_class = 1
             elif len(unique_classes) > 0:
@@ -550,7 +552,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             "log": log_path,
         }
         extra = {
-            "retained_sha256": {"model_artifact": file_sha256(model_path)},
+            "retained_sha256": {"model_artifact": file_sha256(model_path), "predictions_csv": file_sha256(predictions_path)},
             "feature_columns": feature_cols,
             "target_column": cfg.target_column,
             "model": cfg.model_name,

@@ -123,7 +123,7 @@ def configure(
         for port in zoo.input_ports
     )
     zoo.inspect_host_input = staticmethod(inspect_table)
-    zoo.output_ports = (
+    zoo.host_output_ports = (
         OutputPort(
             "model",
             ArtifactKind.FILE,
@@ -157,7 +157,18 @@ def inspect_table(name: str, path: Path, index: int, settings: dict) -> Item:
         header = next(csv.reader(stream), [])
     if not header or len(set(header)) != len(header):
         raise ValueError("Expected unique CSV column names")
-    required = set(settings.get("feature_columns") or [])
+    features = settings.get("feature_columns")
+    if (
+        not isinstance(features, list)
+        or not features
+        or len(set(features)) != len(features)
+    ):
+        raise ValueError("Select distinct feature columns")
+    required = set(features)
+    if required.intersection(
+        {settings.get("target_column"), settings.get("id_column")}
+    ):
+        raise ValueError("Features must exclude the target and row identifier")
     if name == "train":
         if settings.get("target_column"):
             required.add(settings["target_column"])

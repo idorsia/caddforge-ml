@@ -312,6 +312,8 @@ caddforge run ml explore-classifier --config explore_classifier.yaml
 - In the unreleased implementation the local UI owns a separate job and listens on loopback. Close the server with Ctrl+C. Closing the browser alone leaves the server running. Unsaved edits are discarded on exit. Saving creates a separate model version under the explorer run.
 - Provides metric vs threshold plots (0.01 steps) to visualize how metrics move with the decision threshold.
 
+- Requires `streamlit` and `plotly` installed locally (install with the `ui` extra or add manually).
+
 ### Finite threshold edit (unreleased)
 
 The Host API lists the interactive tool as a session requiring
@@ -340,7 +342,7 @@ stays unchanged. Use the derivative's absolute path as `model_path` for
 Model Zoo prediction. Omitted Model Zoo paths now serialize as null and
 still resolve to `artifacts/model.joblib`.
 
-- Requires `streamlit` and `plotly` installed locally (install with the `ui` extra or add manually).
+
 
 ### Python API
 ```python

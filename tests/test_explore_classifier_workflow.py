@@ -170,6 +170,7 @@ def test_streamlit_threshold(tmp_path):
                         predictions_path=str(table),
                         artifact_path=str(model),
                         sha256=digest,
+                        predictions_sha256=file_sha256(table),
                     )
                 ],
             }
@@ -184,4 +185,8 @@ def test_streamlit_threshold(tmp_path):
     assert not (tmp_path / "derivatives").exists()
     ui.button[0].click().run()
     assert ui.success and not ui.exception
+    table.write_text("changed")
+    ui.run()
+    assert ui.error and "Predictions changed" in ui.error[0].value
+    assert not ui.button
     assert file_sha256(model) == digest

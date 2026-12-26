@@ -9,8 +9,8 @@ import time
 
 import pytest
 
-host = pytest.importorskip("caddforge.host")
-if not hasattr(host, "RetainedSource"):
+host = pytest.importorskip("caddforge.host.catalog")
+if not hasattr(host, "host_outputs"):
     pytest.skip("Requires retained-source support", allow_module_level=True)
 from caddforge.host.conformance import Client, check_descriptor, check_review
 
@@ -51,6 +51,15 @@ def test_threshold_bridge(tmp_path):
         target_column="y",
         id_column="id",
     )
+    for leaked in ("id", "y"):
+        rejected = client.request(
+            "validate",
+            tool=zoo["id"],
+            descriptor=zoo["descriptor_fingerprint"],
+            settings={**settings, "feature_columns": [leaked]},
+            inputs={"train": [asset["handle"]]},
+        )
+        assert "error" in rejected
     review = check_review(client, zoo, {"train": [asset["handle"]]}, settings)
 
     def submit(review, key):
@@ -89,3 +98,52 @@ def test_threshold_bridge(tmp_path):
     assert provenance["sha256"] == edited["model_artifact"]["sha256"]
     assert provenance["positive_class"] == 0 and provenance["classes"] == [0, 2]
     assert provenance["threshold"] == 0.7
+
+
+def test_pipeline_aliases(tmp_path):
+    from types import SimpleNamespace
+
+    from caddforge.core import JobStatus, Result
+    from caddforge.pipeline.executor import PipelineExecutor
+    from cadd_ml.tool import ModelZooTool
+
+    paths = {
+        key: tmp_path / key
+        for key in (
+            "model_artifact",
+            "predictions_csv",
+            "metrics_json",
+            "results_json",
+            "log",
+        )
+    }
+    artifacts = PipelineExecutor._artifacts_from_result(
+        None,
+        SimpleNamespace(outputs={}, id="train"),
+        Result("job", "model-zoo", JobStatus.COMPLETED, paths=paths),
+        ModelZooTool,
+    )
+    assert {key: item.path for key, item in artifacts.items()} == paths
+
+
+def test_worker_rejects_replacement_before_load(tmp_path, monkeypatch):
+    from cadd_ml.explore_classifier.batch import ThresholdWorkflow, ThresholdConfig
+    from caddforge.core.filesystem import file_sha256
+    import joblib
+
+    source = tmp_path / "asset.joblib"
+    source.write_bytes(b"first")
+    workflow = ThresholdWorkflow(ThresholdConfig(model_path=source, threshold=0.7))
+    job = workflow.prepare_job()
+    job.run_directory = tmp_path / "worker"
+    job.run_directory.mkdir()
+    job.metadata.update(
+        host_review="review", host_input_sha256={"model": [file_sha256(source)]}
+    )
+    source.write_bytes(b"replacement")
+    monkeypatch.setattr(
+        joblib, "load", lambda *args: pytest.fail("unverified model loaded")
+    )
+    with pytest.raises(ValueError, match="changed"):
+        workflow.run(job)
+    assert not (job.run_directory / "derivatives").exists()

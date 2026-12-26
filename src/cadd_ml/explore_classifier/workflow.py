@@ -169,12 +169,27 @@ class ExploreClassifierWorkflow(Workflow):  # type: ignore[misc]
             {
                 "name": m.name,
                 "sha256": file_sha256(m.artifact_path),
+                "predictions_sha256": file_sha256(m.predictions_path),
                 "predictions_path": str(m.predictions_path.resolve()),
                 "artifact_path": str(m.artifact_path.resolve()),
                 "positive_class": m.positive_class,
             }
             for m in models
         ]
+        for item in meta:
+            record = Path(item["predictions_path"]).with_name("result_record.json")
+            if record.is_file():
+                hashes = (
+                    json.loads(record.read_text())
+                    .get("extra", {})
+                    .get("retained_sha256", {})
+                )
+                for key, field in (
+                    ("model_artifact", "sha256"),
+                    ("predictions_csv", "predictions_sha256"),
+                ):
+                    if key in hashes and hashes[key] != item[field]:
+                        raise ValueError("Training artifacts have changed")
         meta_path = run_dir / "explore_classifier_meta.json"
         meta_path.write_text(
             json.dumps({"models": meta, "default_model": self.config.model_name})
