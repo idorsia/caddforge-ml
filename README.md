@@ -1,7 +1,7 @@
 # CADDForge ML Tool
 
 Install this plugin with `python -m pip install caddforge-ml`. It depends directly
-on `caddforge-core>=0.23.0`; Python imports and CLI commands still use `caddforge`.
+on `caddforge-core>=0.27.0`; Python imports and CLI commands still use `caddforge`.
 For the complete public toolbox, including user-facing extras, install
 `python -m pip install caddforge`. When migrating an existing environment, uninstall
 the former `caddforge` core distribution before installing renamed core and updated plugins.
@@ -310,12 +310,12 @@ caddforge run ml explore-classifier --config explore_classifier.yaml
 ```
 
 - Opens a Streamlit UI to select classifiers (for factory runs), adjust decision threshold (binary only), view confusion matrix and metrics, and save the chosen threshold.
-- In the unreleased implementation the local UI owns a separate job and listens on loopback. Close the server with Ctrl+C. Closing the browser alone leaves the server running. Unsaved edits are discarded on exit. Saving creates a separate model version under the explorer run.
+- The local UI owns a separate job and listens on loopback. Close the server with Ctrl+C. Closing the browser alone leaves the server running. Unsaved edits are discarded on exit. Saving creates a separate model version under the explorer run.
 - Provides metric vs threshold plots (0.01 steps) to visualize how metrics move with the decision threshold.
 
 - Requires `streamlit` and `plotly` installed locally (install with the `ui` extra or add manually).
 
-### Finite threshold edit (unreleased)
+### Finite threshold edit
 
 The Host API lists the interactive tool as a session requiring
 `streamlit.session.v1`. Its local batch bridge offers `ml/classifier-threshold`
@@ -357,7 +357,7 @@ result = wf.run(job)  # launches Streamlit UI
 
 ## ANNalog Analogue Generator
 
-Install ANNalog with `python -m pip install "caddforge-ml[annalog]==0.5.0"`.
+Install ANNalog with `python -m pip install "caddforge-ml[annalog]==0.6.0"`.
 
 
 Generates medicinal-chemistry analogues of one or more seed molecules using the
@@ -895,7 +895,7 @@ and `pypi` environment before pushing release tags. Runtime CADDForge
 dependencies must already be available publicly; publish core first,
 and publish docking/descriptors before MD.
 
-## Portable training and PCA (unreleased)
+## Portable training and PCA
 
 The Workbench offers local training for Simple GP, Model Zoo and Model Factory,
 and a local PCA tool. Review the CSV header and selected roles before running.
@@ -932,7 +932,7 @@ A row excluded from log fitting is labeled `excluded` in the prediction table.
 The model card records the fitted target separately from the evaluation column.
 Package versions describe the environment writing the card.
 
-### Unreleased ANNalog Workbench and Host v1 support
+### ANNalog Workbench and Host v1 support
 
 Install `caddforge-ml[annalog]` in the scientific environment. The Workbench
 uses local execution. Select one SMILES or supply a seed file and review
