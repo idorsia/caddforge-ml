@@ -302,7 +302,7 @@ cat > explore_classifier.yaml <<'YAML'
 job_id: <existing_job_id>
 run_base: runs
 # model_name: random_forest   # optional; required for model-factory to preselect
-positive_class: 1             # optional; defaults to 1
+# positive_class: 1           # optional override, defaults to stored label or second fitted class
 YAML
 
 caddforge run ml explore-classifier --config explore_classifier.yaml

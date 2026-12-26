@@ -190,3 +190,42 @@ def test_streamlit_threshold(tmp_path):
     assert ui.error and "Predictions changed" in ui.error[0].value
     assert not ui.button
     assert file_sha256(model) == digest
+
+
+def test_derivative_prediction_matches_across_chunks(tmp_path):
+    import joblib
+    from sklearn.neighbors import KNeighborsClassifier
+    from sklearn.pipeline import make_pipeline
+    from cadd_ml.explore_classifier.derivative import save_derivative
+    from cadd_ml.model_zoo.workflow import ModelZooConfig, ModelZooWorkflow
+    import pytest
+
+    path = fitted(tmp_path)
+    bundle = joblib.load(path)
+    train = [[i] for i in range(1, 5) for _ in range(4)]
+    labels = [0 if j < count else 2 for count in (1, 2, 3, 1) for j in range(4)]
+    bundle.pipeline = make_pipeline(KNeighborsClassifier(n_neighbors=4)).fit(
+        train, labels
+    )
+    bundle.model_name = "knn"
+    joblib.dump(bundle, path)
+    model = save_derivative(path, tmp_path / "versions", 0.5, 0) / "model.joblib"
+    test = tmp_path / "test.csv"
+    test.write_text("x,y\n1,0\n2,2\n3,0\n4,2\n")
+    for chunk in (None, 1, 2):
+        cfg = ModelZooConfig(
+            mode="predict",
+            model_path=model,
+            test_path=test,
+            predict_chunk_rows=chunk,
+            target_column="y",
+            run_directory=tmp_path / f"run-{chunk}",
+            registry_path=tmp_path / "registry.sqlite",
+        )
+        workflow = ModelZooWorkflow(cfg)
+        result = workflow.run(workflow.prepare_job())
+        assert result.status == JobStatus.COMPLETED, result.metrics
+        table = pd.read_csv(result.paths["predictions_csv"])
+        assert list(table["id"]) == [0, 1, 2, 3]
+        assert list(table["y_pred"]) == [2, 0, 0, 2]
+        assert result.metrics["log_loss"] == pytest.approx(0.6637014216458493)

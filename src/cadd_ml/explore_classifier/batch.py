@@ -21,6 +21,7 @@ class ThresholdConfig(BaseConfig):
         description="Trusted fitted Model Zoo bundle. Never load untrusted files."
     )
     threshold: float = Field(
+        strict=True,
         ge=0,
         le=1,
         allow_inf_nan=False,

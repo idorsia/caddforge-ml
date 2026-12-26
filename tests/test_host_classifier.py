@@ -80,6 +80,15 @@ def test_threshold_bridge(tmp_path):
 
     fitted = submit(review, "train")["model_artifact"]
     assert fitted["producer"]["tool"] == zoo["id"]
+    for cutoff in (False, True, 0, 1):
+        outcome = client.request(
+            "validate",
+            tool=tool["id"],
+            descriptor=tool["descriptor_fingerprint"],
+            inputs={"model": [fitted["handle"]]},
+            settings={"threshold": cutoff},
+        )
+        assert ("error" in outcome) == isinstance(cutoff, bool)
     edit = check_review(
         client,
         tool,

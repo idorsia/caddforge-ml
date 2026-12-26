@@ -224,19 +224,8 @@ class ClassificationAggregator:
             key = (int(t), int(p))
             self.confusion[key] = self.confusion.get(key, 0) + 1
         if proba is not None and classes is not None:
-            try:
-                # align true labels to class indices
-                class_to_idx = {c: i for i, c in enumerate(classes)}
-                idx = np.array([class_to_idx.get(t, -1) for t in y_true])
-                mask = idx >= 0
-                if mask.any():
-                    chosen = proba[mask, :]
-                    true_idx = idx[mask]
-                    true_probs = chosen[np.arange(chosen.shape[0]), true_idx]
-                    self.log_loss_sum += float(-np.log(np.clip(true_probs, 1e-12, 1.0)).sum())
-                    self.log_loss_count += int(mask.sum())
-            except Exception:
-                pass
+            self.log_loss_sum += float(metrics.log_loss(y_true, proba, labels=classes, normalize=False))
+            self.log_loss_count += len(y_true)
 
     def finalize(self) -> dict[str, float]:
         if self.total == 0:
@@ -624,7 +613,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                     if proba_cols:
                         proba = preds_df[proba_cols].to_numpy()
                         if classes_cache is None:
-                            classes_cache = np.array([int(c.split("proba_")[1]) for c in proba_cols])
+                            classes_cache = np.asarray(bundle.pipeline.classes_)
                     y_pred = preds_df["y_pred"].to_numpy()
                     class_agg.update(
                         y_true_used.to_numpy(),
@@ -743,7 +732,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         if id_column and id_column in predict_df.columns:
             ids = predict_df[id_column].to_numpy()
         else:
-            ids = np.arange(len(predict_df))
+            ids = predict_df.index.to_numpy()
 
         preds = pd.DataFrame({"id": ids, "split": "test" if has_split else "predict"})
         if bundle.smiles_column and bundle.smiles_column in predict_df.columns:
@@ -858,8 +847,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                     }
                 )
                 if "proba_0" in preds:
-                    metrics_out["log_loss"] = float(metrics.log_loss(y_true, proba, labels=np.unique(y_true)))
-                if len(np.unique(y_true)) == 2 and "proba_1" in preds:
+                    metrics_out["log_loss"] = float(metrics.log_loss(y_true, proba, labels=pipeline.classes_))
+                if len(np.unique(y_true)) == 2 and proba is not None and proba.shape[1] == 2:
                     metrics_out["roc_auc"] = float(metrics.roc_auc_score(y_true, preds["proba_1"]))
         return preds, metrics_out
 
