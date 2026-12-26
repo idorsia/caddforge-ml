@@ -99,7 +99,7 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate the run directory, persist metadata/config, and register the job."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -138,6 +138,21 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             if context.allocated_runtime:
                 self.config = self._stage_inputs(work.parent / f"inputs-{job.id}")
             metrics, extra, paths, shortfall = self._generate(work, logger, partial_path, partial_sync)
+            if "gui_contract_version" in job.metadata and "host_review" not in job.metadata:
+                paths["accepted_csv"] = self._review_table(paths["analogs_table"])
+            if "host_review" in job.metadata:
+                model = extra["generator"]
+                provenance = {
+                    "model": {key: model[key] for key in (
+                        "annalog_version", "torch_version", "checkpoint_sha256",
+                        "vocabulary_sha256", "vocabulary_size", "device",
+                    )},
+                    "seeds": [{"seed_id":key, "accepted":values["accepted"]}
+                              for key,values in extra["per_seed"].items()],
+                    "excluded": extra["exclude_list"]["structures"],
+                }
+                paths["provenance"] = work / "provenance.json"
+                paths["provenance"].write_text(json.dumps(provenance, indent=2), encoding="utf-8")
             extra["artifact_sha256"] = {key: file_sha256(path) for key, path in paths.items()}
             if work != context.results_dir:
                 paths = self._publish_scratch_results(paths, work, context.results_dir, context, logger)
@@ -160,6 +175,17 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
         if partial_path.is_file():
             paths["analogs_partial_smi"] = partial_path
         return Result(job.id, self.tool_name, status, metrics, paths, extra)
+
+    def _review_table(self, table: Path) -> Path:
+        """Stream the native TSV into a CSV view for the shared Workbench."""
+        import csv
+        if self.config.output.table_format == "csv":
+            return table
+        view = table.parent / "workbench" / "accepted.csv"
+        view.parent.mkdir(exist_ok=True)
+        with table.open(encoding="utf-8", newline="") as src, view.open("w", encoding="utf-8", newline="") as dst:
+            csv.writer(dst).writerows(csv.reader(src, delimiter="\t"))
+        return view
 
     def _stage_inputs(self, directory: Path) -> AnnalogConfig:
         """Stage only the configured input files on allocated workers."""

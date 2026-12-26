@@ -265,6 +265,7 @@ class GenerationSettings(BaseModel):
         ),
     )
     resources_dir: Path | None = Field(
+        json_schema_extra={"x-caddforge-resource": {"role":"model resource directory", "host_source":"installed annalog==1.0.6"}},
         default=None,
         description=(
             "Directory containing Lev_extended.pt and stereo_experiment_vocab_ttf.pkl. "
@@ -272,10 +273,12 @@ class GenerationSettings(BaseModel):
         ),
     )
     checkpoint_path: Path | None = Field(
+        json_schema_extra={"x-caddforge-resource": {"role":"model checkpoint", "host_source":"installed annalog==1.0.6"}},
         default=None,
         description="Explicit model checkpoint path, overriding resources_dir.",
     )
     vocab_path: Path | None = Field(
+        json_schema_extra={"x-caddforge-resource": {"role":"vocabulary", "host_source":"installed annalog==1.0.6"}},
         default=None,
         description="Explicit vocabulary pickle path, overriding resources_dir.",
     )

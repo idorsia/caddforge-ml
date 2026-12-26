@@ -167,3 +167,7 @@ if find_spec("caddforge.host") is not None:
         from .portable import configure
 
         configure(ExploreClassifierTool, ThresholdTool, ModelZooTool, SimpleGPTool, PCATool, ModelFactoryTool)
+
+        from .analogs.portable import configure as configure_annalog
+
+        configure_annalog(AnnalogTool)

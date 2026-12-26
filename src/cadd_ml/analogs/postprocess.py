@@ -649,6 +649,10 @@ def _read_seed_file(path: Path, config: AnnalogConfig) -> Iterator[tuple[int, st
             id_col = config.id_column or detect_column(
                 fieldnames, ("id", "name", "seed_id", "compound_id", "molecule_id")
             )
+            if id_col and id_col not in fieldnames:
+                raise ValueError(f"Missing seed ID column {id_col}")
+            if len(set(fieldnames)) != len(fieldnames):
+                raise ValueError("Expected unique seed column names")
             for index, row in enumerate(reader, start=1):
                 smiles = (row.get(smiles_col) or "").strip()
                 if not smiles:
