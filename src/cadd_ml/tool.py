@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+from importlib.util import find_spec
+
+from .explore_classifier.batch import ThresholdConfig, ThresholdWorkflow
+
 from caddforge.core import (
     ArtifactKind,
     InputPort,
@@ -136,3 +140,30 @@ class AnnalogTool(ToolPlugin):
             retains_inputs=True, legacy_scatter=False,
         ),
     )
+
+
+
+
+class ThresholdTool(ToolPlugin):
+    """Save a new binary classifier version with a reviewed decision threshold."""
+
+    section = "ml"
+    name = "classifier-threshold"
+    config_cls = ThresholdConfig
+    workflow_cls = ThresholdWorkflow
+    input_ports = (InputPort("model", ArtifactKind.FILE, "model_path"),)
+    output_ports = (
+        OutputPort("model", ArtifactKind.FILE, "model_artifact"),
+        OutputPort("provenance", ArtifactKind.FILE, "provenance"),
+    )
+
+
+
+if find_spec("caddforge.host") is not None:
+
+    from importlib import import_module
+
+    if hasattr(import_module("caddforge.host.catalog"), "host_outputs"):
+        from .portable import configure
+
+        configure(ExploreClassifierTool, ThresholdTool, ModelZooTool)
