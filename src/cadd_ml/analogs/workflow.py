@@ -56,6 +56,7 @@ from .presets import (
 )
 from .report import (
     accepted_columns,
+    review_table,
     record_to_row,
     write_rejected,
     write_sdf,
@@ -99,7 +100,7 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
     def prepare_job(self) -> Job:
         """Allocate the run directory, persist metadata/config, and register the job."""
         job_id = uuid4().hex
-        run_dir = self._default_run_directory(job_id)
+        run_dir = self._default_run_directory(job_id).resolve()
         run_dir.mkdir(parents=True, exist_ok=True)
         job = Job(
             id=job_id,
@@ -138,6 +139,21 @@ class AnnalogWorkflow(Workflow):  # type: ignore[misc]
             if context.allocated_runtime:
                 self.config = self._stage_inputs(work.parent / f"inputs-{job.id}")
             metrics, extra, paths, shortfall = self._generate(work, logger, partial_path, partial_sync)
+            if "host_review" not in job.metadata and "shard_index" not in job.metadata:
+                paths["accepted_csv"] = review_table(paths["analogs_table"], self.config.output)
+            if "host_review" in job.metadata:
+                model = extra["generator"]
+                provenance = {
+                    "model": {key: model[key] for key in (
+                        "annalog_version", "torch_version", "checkpoint_sha256",
+                        "vocabulary_sha256", "vocabulary_size", "device",
+                    )},
+                    "seeds": [{"seed_id":key, "accepted":values["accepted"]}
+                              for key,values in extra["per_seed"].items()],
+                    "excluded": extra["exclude_list"]["structures"],
+                }
+                paths["provenance"] = work / "provenance.json"
+                paths["provenance"].write_text(json.dumps(provenance, indent=2), encoding="utf-8")
             extra["artifact_sha256"] = {key: file_sha256(path) for key, path in paths.items()}
             if work != context.results_dir:
                 paths = self._publish_scratch_results(paths, work, context.results_dir, context, logger)

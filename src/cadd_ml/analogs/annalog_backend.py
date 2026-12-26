@@ -125,6 +125,14 @@ def resolve_resources(config: AnnalogConfig, stack: ExitStack) -> ResolvedResour
     return ResolvedResources(checkpoint=checkpoint, vocab=vocab, source=source)
 
 
+def verify_bundled(resources: ResolvedResources) -> None:
+    """Verify the pair shipped in the supported ANNalog 1.0.6 wheel."""
+    if (resources.source != "bundled" or
+            checksum(resources.checkpoint) != "9e22e755b5d47da3c678bc19073e4f4af12ae061c91a7e5382cea67e30fad97b" or
+            checksum(resources.vocab) != "4e0330ab3a7e17a99296c69b0cde6132d589ed8d7ce644ea86839705bf00d6ea"):
+        raise AnnalogUnavailableError("Install the original ANNalog 1.0.6 checkpoint and vocabulary")
+
+
 def resolve_device(requested: str | None) -> str:
     """Resolve the torch device actually used.
 
@@ -459,6 +467,8 @@ class AnnalogBackendGenerator:
             from annalog.SMILES_generator import SMILESGenerator
 
             self._resources = resolve_resources(self.config, self._stack)
+            if self._resources.source == "bundled":
+                verify_bundled(self._resources)
             self._device = resolve_device(self.config.generation.device)
             logger.info(
                 "Loading ANNalog model from %s on %s with %s core(s)",
@@ -679,6 +689,7 @@ class AnnalogBackendGenerator:
             payload["resource_source"] = self._resources.source
             try:
                 payload["checkpoint_sha256"] = checksum(self._resources.checkpoint)
+                payload["vocabulary_sha256"] = checksum(self._resources.vocab)
             except OSError:  # pragma: no cover - provenance is best-effort
                 payload["checkpoint_sha256"] = None
         payload["vocabulary_size"] = len(self._vocabulary) or None

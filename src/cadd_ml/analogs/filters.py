@@ -186,11 +186,18 @@ def _read_exclude_values(
                 f"Exclude list {path} has no column {column!r}. "
                 f"Columns present: {fieldnames}"
             )
-        return [
-            (row.get(column) or "").strip()
-            for row in reader
-            if (row.get(column) or "").strip()
-        ]
+        return [row[column].strip() for row in checked_rows(reader, column)]
+
+
+def checked_rows(reader: csv.DictReader, column: str) -> Iterable[dict[str, str]]:
+    """Reject ambiguous records before a seed or exclusion can be lost."""
+    header = [name.strip().casefold() for name in reader.fieldnames or []]
+    if not all(header) or len(header) != len(set(header)):
+        raise ValueError("Expected distinct nonempty column names")
+    for row in reader:
+        if None in row or None in row.values() or not row[column].strip():
+            raise ValueError(f"Malformed record or missing SMILES on line {reader.line_num}")
+        yield row
 
 
 def detect_column(fieldnames: Iterable[str], candidates: tuple[str, ...]) -> str | None:

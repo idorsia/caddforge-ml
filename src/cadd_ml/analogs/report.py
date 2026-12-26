@@ -198,3 +198,14 @@ def write_sdf(
             writer.write(mol)
     finally:
         writer.close()
+
+
+def review_table(table: Path, output: OutputSettings) -> Path:
+    """Stream the native TSV into a CSV view for the shared Workbench."""
+    if output.table_format == "csv":
+        return table
+    view = table.parent / "workbench" / "accepted.csv"
+    view.parent.mkdir(exist_ok=True)
+    with table.open(encoding="utf-8", newline="") as src, view.open("w", encoding="utf-8", newline="") as dst:
+        csv.writer(dst).writerows(csv.reader(src, delimiter="\t"))
+    return view

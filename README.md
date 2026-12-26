@@ -931,3 +931,30 @@ For logged targets use the linear-scale variance columns for original units.
 A row excluded from log fitting is labeled `excluded` in the prediction table.
 The model card records the fitted target separately from the evaluation column.
 Package versions describe the environment writing the card.
+
+### Unreleased ANNalog Workbench and Host v1 support
+
+Install `caddforge-ml[annalog]` in the scientific environment. The Workbench
+uses local execution. Select one SMILES or supply a seed file and review
+the portfolio, thresholds and exclusions. Use the bundled ANNalog 1.0.6
+model. The process API and browser reject overrides of
+`generation.resources_dir`, `generation.checkpoint_path` and
+`generation.vocab_path`. These settings carry `x-caddforge-resource`
+metadata. Custom model files are for trusted local CLI or Python use only.
+
+With Host v1 bind `seed` to a single string or `seeds` to an uploaded
+SMI, CSV or TSV file. To repeat a molecule give each occurrence a distinct
+seed ID. To exclude structures bind `exclude_file` to one SMI, CSV or TSV
+handle. The producer uses the nested `exclude.path` selector and default
+canonical matching. Use the default TSV output names and keep the rejection
+audit enabled. For example, select `mode: close`, set
+`targets.target_molecules` to 5 and `generation.device` to cpu.
+The chemistry settings and model defaults are those of the installed plugin.
+
+Read `provenance` for ordered seed IDs, accepted counts and checkpoint
+and vocabulary SHA-256 values. Use `seed_id` and one-based within-seed
+`rank` in the accepted table to match the `seed_id:rank` product names.
+The SMILES file has no coordinates. With `output.write_sdf` enabled, the SDF
+contains generated 2D depictions. Inspect the rejected table for candidate
+SMILES and reasons. A completed non-strict run can have zero products.
+The rejection audit and original seed counts still apply.

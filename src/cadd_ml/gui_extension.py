@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any
 
 from caddforge.config import BaseConfig
-from caddforge.gui import GuiFieldGroup, GuiResultView, GuiToolSpec
+from caddforge.gui import GuiInputChoiceSpec, GuiFieldGroup, GuiResultView, GuiToolSpec
 
 from .tool import ModelFactoryTool, ModelZooTool, PCATool, SimpleGPTool
 
@@ -126,6 +126,61 @@ def training(tool: type, title: str) -> GuiToolSpec:
     )
 
 
+def prepare_analogues(data: dict[str, Any], *, state_root: Path) -> dict[str, Any]:
+    """Restrict model resources to those installed with ANNalog."""
+    from .analogs.portable import installed_generation
+
+    installed_generation(data)
+    return data
+
+
+def analogue_view() -> GuiToolSpec:
+    """Keep scientific settings in the same model as the CLI."""
+    return GuiToolSpec(
+        tool_id="ml/annalog",
+        title="ANNalog",
+        category="Machine learning",
+        description="Generate analogues from one seed or a file of uniquely identified seeds. Install caddforge-ml[annalog]. Use the bundled checkpoint and vocabulary. Optional SDF coordinates are 2D depictions.",
+        backends=("local",),
+        fixed_fields={"records_manifest": None},
+        config_preparer=prepare_analogues,
+        groups=(
+            GuiFieldGroup("Portfolio", ("mode", "targets", "generation")),
+            GuiFieldGroup(
+                "Selection",
+                (
+                    "size",
+                    "closeness",
+                    "physchem",
+                    "checks",
+                    "dedup_scope",
+                    "dedup_normalization",
+                ),
+            ),
+            GuiFieldGroup("Exclusions", ("exclude",), step="inputs"),
+            GuiFieldGroup("Reports", ("output",)),
+        ),
+        input_choices=(
+            GuiInputChoiceSpec(
+                "seeds",
+                "Seeds",
+                (
+                    GuiFieldGroup("SMILES", ("input_smiles",), step="inputs"),
+                    GuiFieldGroup(
+                        "Seed file",
+                        ("input_path", "smiles_column", "id_column"),
+                        step="inputs",
+                    ),
+                ),
+            ),
+        ),
+        results=(
+            GuiResultView("metrics"),
+            GuiResultView("table", "Accepted analogues", "accepted_csv"),
+        ),
+    )
+
+
 class MLGuiExtension:
     """Use shared configuration, execution and tabular presentation."""
 
@@ -141,4 +196,5 @@ class MLGuiExtension:
         training(ModelZooTool, "Model Zoo"),
         training(ModelFactoryTool, "Model Factory"),
         training(PCATool, "Principal component analysis"),
+        analogue_view(),
     )
