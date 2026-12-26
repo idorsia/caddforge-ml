@@ -151,5 +151,9 @@ def test_log_targets_drops_non_positive(tmp_path: Path):
     assert result.metrics["train_samples"] == 2
     preds = pd.read_csv(result.paths["predictions_csv"])
     assert "gp_mean" in preds and len(preds) == len(train_df)  # predictions cover all input rows
+    assert preds["split"].tolist() == ["train", "excluded", "train"]
+    assert preds["source_row"].tolist() == [1, 2, 3]
+    with pytest.raises(ValueError, match="finite values"):
+        workflow._build_feature_matrix(pd.DataFrame({"f1": [float("nan")]}), ["f1"])
     # ensure variance column present
     assert "gp_variance" in preds

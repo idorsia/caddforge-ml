@@ -326,6 +326,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         X_train = self._build_feature_matrix(train_df, feature_cols)
         y_train_original = train_df[cfg.target_column].to_numpy(dtype=float).reshape(-1)
         y_train = y_train_original.copy()
+        if not np.isfinite(y_train).all():
+            raise ValueError("Training targets must be finite")
         train_df_effective = train_df
         if cfg.log_targets:
             non_pos_mask = y_train <= 0
@@ -419,6 +421,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         self._identify(predictions, cfg.id_column)
         split_label = "train" if cfg.test_path is None else "test"
         predictions.insert(1, "split", split_label)
+        if cfg.test_path is None:
+            predictions.loc[~predictions.index.isin(train_df_effective.index), "split"] = "excluded"
 
         if cfg.smiles_column and cfg.smiles_column in predict_df.columns:
             predictions["smiles"] = predict_df[cfg.smiles_column].astype(str).to_numpy()
@@ -643,6 +647,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         if target_column not in predictions.columns:
             return None
         y_true = predictions[target_column].to_numpy(dtype=float)
+        if not np.isfinite(y_true).all():
+            raise ValueError("Evaluation targets must be finite")
         residuals = y_true - y_pred
         mae = float(np.mean(np.abs(residuals)))
         rmse = float(np.sqrt(np.mean(residuals ** 2)))
@@ -695,7 +701,10 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             parts.append(fps)
         if not parts:
             raise ValueError("No features available. Provide feature_columns and/or a smiles_column.")
-        return np.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+        matrix = np.concatenate(parts, axis=1) if len(parts) > 1 else parts[0]
+        if not np.isfinite(matrix).all():
+            raise ValueError("Feature columns must contain finite values")
+        return matrix
 
     def _setup_logger(self, log_path: Path, job_id: str) -> tuple[logging.Logger, logging.Handler | None]:
         """Set up a file-backed logger for a specific job."""
