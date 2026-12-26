@@ -47,7 +47,8 @@ def write_card(directory: Path, bundle: Any, digest: str, target: str) -> Path:
         card,
         {
             "sha256": digest,
-            "target_column": target,
+            "target_column": getattr(bundle, "target_column", None),
+            "evaluation_column": target,
             "feature_columns": bundle.feature_columns,
             "smiles_column": bundle.smiles_column,
             "fingerprint_types": bundle.fingerprint_types,
@@ -66,7 +67,7 @@ def write_card(directory: Path, bundle: Any, digest: str, target: str) -> Path:
             "class_order": classes.tolist() if classes is not None else None,
             "positive_class": getattr(bundle, "positive_class", None),
             "decision_threshold": getattr(bundle, "decision_threshold", None),
-            "environment": {
+            "execution_environment": {
                 name: version(name)
                 for name in ("caddforge-ml", "scikit-learn", "joblib", "numpy")
             },

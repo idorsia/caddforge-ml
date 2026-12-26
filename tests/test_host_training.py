@@ -194,3 +194,58 @@ def test_gp_reference(tmp_path):
     assert float(row["gp_variance"]) == pytest.approx(0.2)
     assert float(row["gp_observation_variance"]) == pytest.approx(0.45)
     assert "test_rmse" not in result.metrics
+
+
+def test_identity_and_roles(tmp_path):
+    from cadd_ml.tables import read_table
+    from cadd_ml.simple_gp.workflow import SimpleGPConfig
+    from cadd_ml.gui_extension import prepare_tables
+
+    table = tmp_path / "train.csv"
+    data = dict(train_path=table, feature_columns=["x"], target_column="y")
+    with pytest.raises(ValueError, match="Cannot read"):
+        prepare_tables(data, state_root=tmp_path)
+    table.write_text("x,y\n1,2,3\n4,5,6\n")
+    with pytest.raises(ValueError, match="match header"):
+        read_table(table, None)
+    with pytest.raises(ValueError, match="Features must exclude"):
+        prepare_tables(dict(data, feature_columns=["y"]), state_root=tmp_path)
+    with pytest.raises(ValueError, match="Reserved prediction"):
+        SimpleGPConfig(**dict(data, target_column="y_pred"))
+    table.write_text("id,y\nNA,2\nNULL,5\n")
+    assert read_table(table, "id").id.tolist() == ["NA", "NULL"]
+
+
+def test_train_only_scaling(tmp_path):
+    import joblib
+    from cadd_ml.model_zoo.workflow import ModelZooConfig, ModelZooWorkflow
+
+    table = tmp_path / "train.csv"
+    table.write_text("id,x,y,t\nNA,1,1,1\n02,2,2,2\n03,3,3,3\n04,4,4,4\nNULL,5,500,5\n")
+    cfg = ModelZooConfig(
+        train_path=table,
+        target_column="y",
+        time_column="t",
+        standardize_targets=True,
+        id_column="id",
+        model_name="ridge",
+        run_directory=tmp_path / "run",
+        registry_path=tmp_path / "jobs.sqlite",
+    )
+    wf = ModelZooWorkflow(cfg)
+    res = wf.run(wf.prepare_job())
+    bundle = joblib.load(res.paths["model_artifact"])
+    assert bundle.target_column == "y"
+    assert bundle.feature_columns == ["x"]
+    assert bundle.y_mean == pytest.approx(2.5)
+    assert bundle.y_std == pytest.approx(1.25**0.5)
+
+
+def test_factory_binned_uncertainty(tmp_path):
+    from cadd_ml.model_factory.workflow import ModelFactoryWorkflow
+
+    table = tmp_path / "predictions.csv"
+    table.write_text("y_true,y_true_class,y_pred,entropy\n1.1,0,0,0.1\n2.1,1,0,0.5\n")
+    assert ModelFactoryWorkflow._uncertainty_correlation(
+        None, table, "classification"
+    ) == pytest.approx(1)

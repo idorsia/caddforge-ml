@@ -1,16 +1,8 @@
 import json
-import sys
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
-
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-CORE_SRC = ROOT.parent / "caddforge-core" / "src"
-for path in (SRC, CORE_SRC):
-    if path.exists():
-        sys.path.insert(0, str(path))
 
 from cadd_ml.pca.workflow import PCAConfig, PCAWorkflow
 from caddforge.core.job import JobStatus

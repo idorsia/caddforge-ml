@@ -17,7 +17,7 @@ from caddforge.core.execution import default_run_directory
 from caddforge.core.reporting import reported_workflow, report_stage
 from caddforge.core.runtime_context import RuntimeContext
 from caddforge.core.filesystem import copy_verified, file_sha256
-from ..tables import TableConfig
+from ..tables import TableConfig, read_table, resolve_task
 from pydantic import Field, model_validator
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
@@ -184,7 +184,8 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         model_list = cfg.model_names
         if not model_list:
-            model_list = [m for m, (task, *_rest) in MODEL_REGISTRY.items() if task in {cfg.task, "both", None} or cfg.task is None]
+            resolved = resolve_task(cfg, read_table(cfg.train_path, cfg.id_column)[cfg.target_column])
+            model_list = [m for m, (task, *_rest) in MODEL_REGISTRY.items() if task in {resolved, "both"}]
 
         summaries: list[ModelSummary] = []
         for model_name in model_list:
@@ -235,9 +236,9 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             preds_path = res.paths.get("predictions_csv")
             corr = None
             if preds_path:
-                corr = self._uncertainty_correlation(preds_path, task=cfg.task)
+                corr = self._uncertainty_correlation(preds_path, task=res.extra["task"])
             ols_metrics: dict[str, float] = {}
-            if cfg.task == "regression" and preds_path:
+            if res.extra["task"] == "regression" and preds_path:
                 ols_metrics = self._ols_fit_metrics(preds_path)
             confusion = None
             if res.extra["task"] == "classification" and res.extra["class_count"] == 2:
@@ -290,7 +291,9 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
                 paths[key] = model
                 extra["retained_sha256"][key] = file_sha256(model)
                 paths[f"{summary.model}_card"] = Path(summary.paths["model_card"])
-                paths[f"{summary.model}_predictions"] = Path(summary.paths["predictions_csv"])
+                predictions = f"{summary.model}_predictions"
+                paths[predictions] = Path(summary.paths["predictions_csv"])
+                extra["retained_sha256"][predictions] = file_sha256(paths[predictions])
         metrics_out["models_succeeded"] = sum(bool(m.paths) for m in summaries)
         metrics_out["models_failed"] = len(summaries) - metrics_out["models_succeeded"]
         return metrics_out, extra, paths
@@ -339,7 +342,9 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         if task == "classification" or ("proba_0" in preds.columns or "entropy" in preds.columns):
             if "y_true" not in preds or "y_pred" not in preds:
                 return None
-            error = (preds["y_true"] != preds["y_pred"]).astype(float)
+            error = (preds.get("y_true_class", preds["y_true"]) != preds["y_pred"]).astype(float)
+            if not np.std(error) > 0:
+                return None
             if "entropy" in preds:
                 entropy = preds["entropy"].to_numpy()
                 if np.std(entropy) > 0:
@@ -349,6 +354,8 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             if "y_true" not in preds or "y_pred" not in preds:
                 return None
             abs_err = np.abs(preds["y_true"].to_numpy() - preds["y_pred"].to_numpy())
+            if not np.std(abs_err) > 0:
+                return None
             if "y_std" in preds and np.std(preds["y_std"]) > 0:
                 return float(np.corrcoef(preds["y_std"], abs_err)[0, 1])
             if "gp_std" in preds and np.std(preds["gp_std"]) > 0:

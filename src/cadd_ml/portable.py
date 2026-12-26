@@ -303,7 +303,6 @@ def output(
 
 def inspect_table(name: str, path: Path, index: int, settings: dict) -> Item:
     """Resolve column roles against the input header without reading estimator bytes."""
-    import csv
 
     predicting = settings.get("mode") == "predict"
     if name in ("model", "train") and predicting != (name == "model"):
@@ -312,20 +311,38 @@ def inspect_table(name: str, path: Path, index: int, settings: dict) -> Item:
         )
     if name == "model":
         return inspect_model(name, path, index, settings)
-    with path.open(encoding="utf-8-sig", newline="") as stream:
-        header = next(csv.reader(stream), [])
+    return inspect_header(name, path, index, settings, explicit=True)
+
+
+def inspect_header(
+    name: str, path: Path, index: int, settings: dict, *, explicit: bool
+) -> Item:
+    """Validate selected roles with one bounded CSV header read."""
+    import csv
+
+    try:
+        with path.open(encoding="utf-8-sig", newline="") as stream:
+            line = stream.readline(65537)
+        if len(line) > 65536:
+            raise ValueError("CSV header exceeds 65536 characters")
+        header = next(csv.reader([line], strict=True), [])
+    except (OSError, UnicodeError, csv.Error) as error:
+        raise ValueError(f"Cannot read {name} CSV header") from error
     if not header or len(set(header)) != len(header) or not all(header):
         raise ValueError("Expected unique CSV column names")
-    features = settings.get("feature_columns")
+    features = settings.get("feature_columns") or []
     if (
         not isinstance(features, list)
-        or not features
+        or (explicit and not features)
+        or not all(isinstance(column, str) for column in features)
         or len(set(features)) != len(features)
     ):
         raise ValueError("Select distinct feature columns")
     required = set(features)
     for key in ("target_column", "id_column", "smiles_column", "time_column"):
         selected = settings.get(key)
+        if selected and not isinstance(selected, str):
+            raise ValueError(f"Invalid {key}")
         if selected in features:
             raise ValueError(
                 "Features must exclude identifiers, SMILES, time and target"

@@ -19,7 +19,7 @@ from caddforge.core.reporting import reported_workflow, report_stage
 from caddforge.core.runtime_context import RuntimeContext
 from caddforge.core.filesystem import file_sha256
 from ..model_io import load_model, reviewed_digest, write_card
-from ..tables import TableConfig
+from ..tables import TableConfig, read_table
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
 from caddforge.core.result import Result
@@ -155,6 +155,9 @@ class SimpleGPConfig(TableConfig):  # type: ignore[misc]
 
     @model_validator(mode="after")
     def _validate_paths(self) -> "SimpleGPConfig":
+        for field in (self.target_column, self.id_column):
+            if field and (field.startswith("gp_") or field in {"source_row", "split", "y_pred", "y_std", "y_std_linear", "y_variance_linear", "y_observation_std"}):
+                raise ValueError(f"Reserved prediction column {field}")
         if self.mode == "train" and not self.train_path:
             raise ValueError("train_path is required in train mode.")
         if self.mode == "predict" and not self.test_path:
@@ -291,8 +294,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         self, results_dir: Path, log_path: Path, run_logger: logging.Logger
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
-        train_df = pd.read_csv(cfg.train_path, dtype={cfg.id_column: str} if cfg.id_column else None)
-        predict_df = pd.read_csv(cfg.test_path, dtype={cfg.id_column: str} if cfg.id_column else None) if cfg.test_path else train_df.copy()
+        train_df = read_table(cfg.train_path, cfg.id_column)
+        predict_df = read_table(cfg.test_path, cfg.id_column) if cfg.test_path else train_df.copy()
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if cfg.test_path:
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
@@ -302,7 +305,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         if cfg.use_pca and cfg.kernel.lower() != "rbf":
             raise ValueError("use_pca=True requires kernel='rbf' (PCA is intended for RBF kernels).")
 
-        ignored = set(cfg.ignore_columns + [cfg.target_column])
+        ignored = {*cfg.ignore_columns, cfg.target_column, cfg.id_column}
         if cfg.smiles_column:
             ignored.add(cfg.smiles_column)
         default_feature_cols = [c for c in train_df.columns if c not in ignored]
@@ -454,7 +457,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         test_metrics: dict[str, float] | None = None
         if cfg.save_report:
             if cfg.test_path is not None:
-                test_metrics = self._maybe_compute_test_metrics(predictions, cfg.target_column)
+                test_metrics = self._maybe_compute_test_metrics(predict_df, mu_pred, cfg.target_column)
             report = {
                 "train": {"mae": train_mae, "rmse": train_rmse},
                 "test": test_metrics or {},
@@ -525,7 +528,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         predict_path = cfg.test_path
         if predict_path is None:
             raise ValueError("test_path is required in predict mode.")
-        predict_df = pd.read_csv(predict_path, dtype={cfg.id_column: str} if cfg.id_column else None)
+        predict_df = read_table(predict_path, cfg.id_column)
         run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), predict_path)
 
         bundle = self._load_model_bundle(expected, cfg, results_dir)
@@ -597,13 +600,13 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             )
 
         if cfg.target_column in predict_df.columns:
-            predictions[cfg.target_column] = predict_df[cfg.target_column].to_numpy(dtype=float)
+            predictions["y_true"] = predict_df[cfg.target_column].to_numpy(dtype=float)
 
         predictions_path = results_dir / cfg.predictions_filename
         predictions.to_csv(predictions_path, index=False)
         run_logger.info("Wrote predictions to %s", predictions_path)
 
-        test_metrics = self._maybe_compute_test_metrics(predictions, cfg.target_column)
+        test_metrics = self._maybe_compute_test_metrics(predict_df, mu_pred, cfg.target_column)
         metrics: dict[str, Any] = {"predict_samples": len(predictions)}
         if test_metrics:
             metrics.update({f"test_{k}": v for k, v in test_metrics.items()})
@@ -635,12 +638,11 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         else:
             predictions.insert(0, "id", ids)
 
-    def _maybe_compute_test_metrics(self, predictions: pd.DataFrame, target_column: str) -> dict[str, float] | None:
+    def _maybe_compute_test_metrics(self, predictions: pd.DataFrame, y_pred: np.ndarray, target_column: str) -> dict[str, float] | None:
         """Compute test metrics if a target column is available in predictions."""
         if target_column not in predictions.columns:
             return None
         y_true = predictions[target_column].to_numpy(dtype=float)
-        y_pred = predictions["gp_mean"].to_numpy(dtype=float)
         residuals = y_true - y_pred
         mae = float(np.mean(np.abs(residuals)))
         rmse = float(np.sqrt(np.mean(residuals ** 2)))
@@ -782,6 +784,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
 
         scaler, pca = pca_bundle if pca_bundle else (None, None)
         bundle = SimpleGPModelBundle(
+            target_column=cfg.target_column,
             model=model,
             standardize_targets=cfg.standardize_targets,
             y_mean=y_mean,
@@ -821,6 +824,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         bundle = load_model(model_path, expected)
         if not isinstance(bundle, SimpleGPModelBundle):
             raise ValueError("Loaded model file is not a SimpleGPModelBundle.")
+        if expected and getattr(bundle, "target_column", None) != cfg.target_column:
+            raise ValueError("Target does not match fitted model")
         if expected and (cfg.feature_columns != bundle.feature_columns or cfg.smiles_column != bundle.smiles_column):
             raise ValueError("Reviewed feature columns differ from the fitted model")
         return bundle
@@ -931,6 +936,7 @@ class SimpleGPModelBundle:
     pca_model: Any | None
     kernel: str
     noise_variance: float
+    target_column: str | None = None
 
     def pca_info(self) -> dict[str, Any] | None:
         if not self.use_pca:

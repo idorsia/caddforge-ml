@@ -1,15 +1,7 @@
 from pathlib import Path
-import sys
 
 import numpy as np
 import pandas as pd
-
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-CORE_SRC = ROOT.parent / "caddforge-core" / "src"
-for path in (SRC, CORE_SRC):
-    if path.exists():
-        sys.path.insert(0, str(path))
 
 from cadd_ml.model_factory.workflow import ModelFactoryConfig, ModelFactoryWorkflow  # noqa: E402
 from caddforge.core.job import JobStatus  # noqa: E402

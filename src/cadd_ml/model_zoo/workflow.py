@@ -32,7 +32,7 @@ from caddforge.core.reporting import reported_workflow, report_stage
 from caddforge.core.runtime_context import RuntimeContext
 
 from ..model_io import load_model, reviewed_digest, write_card
-from ..tables import TableConfig
+from ..tables import TableConfig, read_table, resolve_task
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
 from caddforge.core.result import Result
@@ -158,6 +158,7 @@ class FittedModelBundle:
     y_mean: float | None
     y_std: float | None
     target_transform: Literal["none", "log", "log1p"]
+    target_column: str | None = None
     positive_class: int | None = None
     decision_threshold: float | None = None
 
@@ -349,35 +350,18 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         cfg = self.config
         if cfg.train_path is None:
             raise ValueError("train_path is required in train mode.")
-        train_df = pd.read_csv(cfg.train_path, dtype={cfg.id_column: str} if cfg.id_column else None)
-        predict_df = pd.read_csv(cfg.test_path, dtype={cfg.id_column: str} if cfg.id_column else None) if cfg.test_path else None
+        train_df = read_table(cfg.train_path, cfg.id_column)
+        predict_df = read_table(cfg.test_path, cfg.id_column) if cfg.test_path else None
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if predict_df is not None:
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
 
         feature_cols = cfg.feature_columns or [
-            c for c in train_df.columns if c not in {cfg.target_column, cfg.smiles_column} | set(cfg.ignore_columns)
+            c for c in train_df.columns if c not in {cfg.target_column, cfg.smiles_column, cfg.id_column, cfg.time_column} | set(cfg.ignore_columns)
         ]
 
-        target_series = train_df[cfg.target_column]
-        is_numeric_target = pd.api.types.is_numeric_dtype(target_series)
-
-        thresholds = cfg.classification_thresholds
-        if thresholds is not None:
-            thresholds = sorted(thresholds)
-
-        if cfg.task:
-            task = cfg.task
-            if task == "regression" and thresholds:
-                raise ValueError("classification_thresholds provided but task='regression'; remove thresholds or set task='classification'.")
-            if task == "regression" and not is_numeric_target:
-                raise ValueError("Non-numeric target detected but task='regression' was requested.")
-        else:
-            if thresholds is not None:
-                task = "classification"
-            else:
-                task = "regression" if is_numeric_target else "classification"
-
+        task = resolve_task(cfg, train_df[cfg.target_column])
+        thresholds = sorted(cfg.classification_thresholds) if cfg.classification_thresholds is not None else None
         run_logger.info("Task resolved as %s", task)
 
         X = self._build_feature_matrix(
@@ -416,12 +400,6 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 else:
                     raise ValueError(f"target_transform='{cfg.target_transform}' has invalid targets ({invalid_label}).")
             y = self._apply_target_transform(y, cfg.target_transform)
-        if task == "regression" and cfg.standardize_targets:
-            y_mean = float(np.mean(y))
-            y_std = float(np.std(y))
-            if y_std > 0:
-                y = (y - y_mean) / y_std
-
         if thresholds is not None and task == "classification":
             y = np.digitize(y_raw, thresholds)
 
@@ -465,6 +443,12 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
             )
             split_label = False
 
+        if task == "regression" and cfg.standardize_targets:
+            y_mean = float(np.mean(y_train))
+            y_std = float(np.std(y_train))
+            if y_std > 0:
+                y_train = (y_train - y_mean) / y_std
+
         pipeline = self._build_pipeline(task, cfg.model_name, cfg.model_params)
         pipeline.fit(X_train, y_train)
 
@@ -486,6 +470,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 pos_class = int(np.max(unique_classes))
 
         bundle = FittedModelBundle(
+            target_column=cfg.target_column,
             pipeline=pipeline,
             task=task,
             model_name=cfg.model_name,
@@ -567,7 +552,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
     ) -> tuple[dict[str, Any], int]:
         """Stream prediction in chunks to reduce memory usage on large CSVs."""
         chunk_size = cfg.predict_chunk_rows or 50000
-        reader = pd.read_csv(cfg.test_path, dtype={cfg.id_column: str} if cfg.id_column else None, chunksize=chunk_size)
+        reader = read_table(cfg.test_path, cfg.id_column, chunksize=chunk_size)
         header_written = False
         total_rows = 0
         regression_agg: RegressionAggregator | None = None
@@ -660,7 +645,7 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
                 run_logger,
             )
         else:
-            predict_df = pd.read_csv(cfg.test_path, dtype={cfg.id_column: str} if cfg.id_column else None)
+            predict_df = read_table(cfg.test_path, cfg.id_column)
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
             X_test = self._build_feature_matrix(
                 predict_df,
@@ -908,6 +893,8 @@ class ModelZooWorkflow(Workflow):  # type: ignore[misc]
         if not hasattr(bundle, "target_transform"):
             # Backward compatibility with legacy bundles that stored log_targets.
             bundle.target_transform = "log" if getattr(bundle, "log_targets", False) else "none"
+        if expected and getattr(bundle, "target_column", None) != cfg.target_column:
+            raise ValueError("Target does not match fitted model")
         if expected and (cfg.feature_columns != bundle.feature_columns or cfg.smiles_column != bundle.smiles_column):
             raise ValueError("Reviewed feature columns differ from the fitted model")
         return bundle

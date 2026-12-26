@@ -1,17 +1,8 @@
 from pathlib import Path
-import sys
 import json
 
 import pandas as pd
 import pytest
-
-# Allow running tests without installing packages in editable mode.
-ROOT = Path(__file__).resolve().parents[1]
-SRC = ROOT / "src"
-CORE_SRC = ROOT.parent / "caddforge-core" / "src"
-for path in (SRC, CORE_SRC):
-    if path.exists():
-        sys.path.insert(0, str(path))
 
 from cadd_ml import SimpleGPConfig, SimpleGPWorkflow
 from caddforge.core.job import JobStatus

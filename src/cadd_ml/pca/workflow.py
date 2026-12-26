@@ -15,10 +15,11 @@ from pydantic import Field, field_validator, model_validator
 from sklearn.decomposition import PCA
 from sklearn.preprocessing import StandardScaler
 
+from caddforge.core.filesystem import file_sha256
 from caddforge.core.execution import default_run_directory
 from caddforge.core.reporting import reported_workflow, report_stage
 from caddforge.core.runtime_context import RuntimeContext
-from ..tables import TableConfig
+from ..tables import TableConfig, read_table
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
 from caddforge.core.result import Result
@@ -34,7 +35,7 @@ class PCAConfig(TableConfig):  # type: ignore[misc]
     id_column: str | None = Field(default=None, description="Optional original row identifier.")
     feature_columns: list[str] | None = Field(
         default=None,
-        description="Explicit feature columns. If omitted, all columns except ignore_columns are used.",
+        description="Explicit feature columns. If omitted, all columns except id_column and ignore_columns are used.",
     )
     ignore_columns: list[str] = Field(
         default_factory=list,
@@ -173,7 +174,7 @@ class PCAWorkflow(Workflow):  # type: ignore[misc]
 
     def _compute_pca(self, results_dir: Path, run_logger: logging.Logger) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
-        df = pd.read_csv(cfg.data_path, dtype={cfg.id_column: str} if cfg.id_column else None)
+        df = read_table(cfg.data_path, cfg.id_column)
         run_logger.info("Loaded %s rows from %s", len(df), cfg.data_path)
 
         feature_cols = cfg.feature_columns
@@ -258,6 +259,7 @@ class PCAWorkflow(Workflow):  # type: ignore[misc]
             "explained_variance_ratio_sum": float(explained_variance_ratio.sum()),
         }
         extra = {
+            "retained_sha256": {"scores_csv": file_sha256(scores_path)},
             "feature_columns": feature_cols,
             "standardize": cfg.standardize,
         }

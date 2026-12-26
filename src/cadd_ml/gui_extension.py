@@ -12,6 +12,19 @@ from caddforge.gui import GuiFieldGroup, GuiResultView, GuiToolSpec
 from .tool import ModelFactoryTool, ModelZooTool, PCATool, SimpleGPTool
 
 
+def prepare_tables(data: dict[str, Any], *, state_root: Path) -> dict[str, Any]:
+    """Validate table roles before the workbench enables review."""
+    from .portable import inspect_header
+
+    for name in ("train", "test", "data"):
+        path = data.get(f"{name}_path")
+        if path:
+            if not isinstance(path, (Path, str)):
+                raise ValueError(f"Invalid {name} CSV path")
+            inspect_header(name, Path(path), 0, data, explicit=False)
+    return data
+
+
 def review(config: BaseConfig) -> dict[str, Any]:
     """Show a bounded set of available column names alongside the selected roles."""
     rows = {}
@@ -19,8 +32,14 @@ def review(config: BaseConfig) -> dict[str, Any]:
         path = getattr(config, field, None)
         if path is None:
             continue
-        with Path(path).open(encoding="utf-8-sig", newline="") as stream:
-            header = next(csv.reader([stream.readline(65536)]), [])
+        try:
+            with Path(path).open(encoding="utf-8-sig", newline="") as stream:
+                header = next(csv.reader([stream.readline(65536)]), [])
+        except (OSError, UnicodeError, csv.Error):
+            return {
+                "rows": {},
+                "warnings": [f"Cannot read {field}. Check the file before submitting."],
+            }
         rows[f"{field} columns"] = ", ".join(header[:64])[:2048]
     for key in (
         "id_column",
@@ -54,6 +73,7 @@ def training(tool: type, title: str) -> GuiToolSpec:
         else "Train on a CSV table. Use the Host API for prediction from retained models.",
         backends=("local",),
         fixed_fields=fixed,
+        config_preparer=prepare_tables,
         review_adapter=review,
         groups=(
             GuiFieldGroup(
