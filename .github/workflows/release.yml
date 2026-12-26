@@ -81,8 +81,8 @@ jobs:
           OPENBLAS_NUM_THREADS: '1'
         run: |-
           # Keep testing the public Core above while the Host API awaits release.
-          if ! python -c 'from caddforge.host import RetainedSource' ; then
-            python -m pip --isolated install --force-reinstall --no-deps 'git+https://github.com/idorsia/caddforge-core.git@035958c51595cd7f7b8922cecb8fb43d26ce6c6e'
+          if ! python -c 'from caddforge.host.catalog import host_outputs' ; then
+            python -m pip --isolated install --force-reinstall --no-deps 'git+https://github.com/idorsia/caddforge-core.git@7d83e39f7ee20b910e22425617be4b4b2b2ac85b'
           fi
           python -c 'import caddforge.host.conformance'
           python -m pip check

@@ -64,8 +64,7 @@ if positive is None:
 if positive not in labels:
     st.error(f"Positive class must be one of {labels}.")
     st.stop()
-st.sidebar.header("Controls")
-pos_class = st.sidebar.selectbox(
+pos_class = st.selectbox(
     "Positive class",
     labels,
     index=labels.index(positive),
@@ -213,6 +212,9 @@ with col2:
     except Exception:
         st.info("Could not compute ROC curve.")
 
+st.write(
+    f"Save a new version of {model_choice} with positive class {pos_class} at probability ≥ {threshold:g}. The original stays unchanged."
+)
 if st.button("Save threshold"):
     try:
         out_path = save_derivative(
