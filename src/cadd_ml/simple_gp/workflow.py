@@ -14,7 +14,12 @@ import numpy as np
 import pandas as pd
 from pydantic import Field, field_validator, model_validator
 
-from caddforge.config import BaseConfig
+from caddforge.core.execution import default_run_directory
+from caddforge.core.reporting import reported_workflow, report_stage
+from caddforge.core.runtime_context import RuntimeContext
+from caddforge.core.filesystem import file_sha256
+from ..model_io import load_model, reviewed_digest, write_card
+from ..tables import TableConfig
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
 from caddforge.core.result import Result
@@ -26,7 +31,7 @@ from .gp_simple import KernelFunc, SimpleGP, rbf_kernel, tanimoto_kernel
 logger = logging.getLogger(__name__)
 
 
-class SimpleGPConfig(BaseConfig):  # type: ignore[misc]
+class SimpleGPConfig(TableConfig):  # type: ignore[misc]
     """Configuration for lightweight Gaussian Process regression.
 
     Supports mixed feature sources (explicit columns plus optional SMILES fingerprints),
@@ -107,8 +112,8 @@ class SimpleGPConfig(BaseConfig):  # type: ignore[misc]
         default="train",
         description="Training (fit + predict) or prediction-only using a serialized model.",
     )
-    model_path: Path = Field(
-        default=Path("artifacts/simple_gp_model.joblib"),
+    model_path: Path | None = Field(
+        default=None,
         description="Path to save/load the serialized model (relative paths go under results/).",
     )
     id_column: str | None = Field(
@@ -221,7 +226,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         record_job(job, registry_path=self.config.registry_path)
         return job
 
-    def run(self, job: Job) -> Result:
+    @reported_workflow(__name__)
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         """Fit or load the GP model, generate predictions, and write artifacts."""
         run_dir = job.run_directory or self._default_run_directory(job.id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -236,11 +242,13 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         job.started_at = started_at
         update_status(job.id, JobStatus.RUNNING, started_at=started_at, registry_path=self.config.registry_path)
 
+        report_stage("Gaussian process predictions")
         try:
             if self.config.mode == "predict":
-                metrics, extra, paths = self._predict_only(results_dir, log_path, run_logger)
+                metrics, extra, paths = self._predict_only(reviewed_digest(job), results_dir, log_path, run_logger)
             else:
                 metrics, extra, paths = self._fit_and_predict(results_dir, log_path, run_logger)
+            extra.setdefault("retained_sha256", {})["predictions_csv"] = file_sha256(paths["predictions_csv"])
             status = JobStatus.COMPLETED
         except Exception as exc:  # pragma: no cover - defensive logging
             run_logger.exception("Simple GP run failed")
@@ -283,8 +291,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         self, results_dir: Path, log_path: Path, run_logger: logging.Logger
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
-        train_df = pd.read_csv(cfg.train_path)
-        predict_df = pd.read_csv(cfg.test_path) if cfg.test_path else train_df.copy()
+        train_df = pd.read_csv(cfg.train_path, dtype={cfg.id_column: str} if cfg.id_column else None)
+        predict_df = pd.read_csv(cfg.test_path, dtype={cfg.id_column: str} if cfg.id_column else None) if cfg.test_path else train_df.copy()
         run_logger.info("Loaded training rows=%s from %s", len(train_df), cfg.train_path)
         if cfg.test_path:
             run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), cfg.test_path)
@@ -370,6 +378,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         train_rmse = float(np.sqrt(np.mean(residuals ** 2)))
 
         var_pred_model = np.maximum(var_pred_model, 0.0)
+        if cfg.standardize_targets and y_std > 0:
+            var_train_model *= y_std ** 2
         var_train_model = np.maximum(var_train_model, 0.0)
         var_pred_linear: np.ndarray | None = None
         var_train_linear: np.ndarray | None = None
@@ -403,13 +413,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             var_pred_observation_linear = np.maximum(var_pred_observation_linear, 0.0)
 
         predictions = predict_df.copy()
-        # ID handling
-        id_col = cfg.id_column
-        if id_col and id_col in predictions.columns:
-            predictions.insert(0, "id", predictions[id_col])
-        else:
-            predictions.insert(0, "id", np.arange(len(predictions)))
-
+        self._identify(predictions, cfg.id_column)
         split_label = "train" if cfg.test_path is None else "test"
         predictions.insert(1, "split", split_label)
 
@@ -449,7 +453,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         report_path: Path | None = None
         test_metrics: dict[str, float] | None = None
         if cfg.save_report:
-            test_metrics = self._maybe_compute_test_metrics(predictions, cfg.target_column)
+            if cfg.test_path is not None:
+                test_metrics = self._maybe_compute_test_metrics(predictions, cfg.target_column)
             report = {
                 "train": {"mae": train_mae, "rmse": train_rmse},
                 "test": test_metrics or {},
@@ -486,7 +491,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         }
         if pca_info:
             extra["pca"] = pca_info
-        self._maybe_save_model_bundle(
+        artifact, fitted = self._save_model_bundle(
             cfg,
             results_dir,
             feature_cols,
@@ -499,6 +504,9 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             "predictions_csv": predictions_path,
             "log": log_path,
         }
+        paths["model_artifact"] = artifact
+        paths["model_card"] = write_card(results_dir, fitted, file_sha256(artifact), cfg.target_column)
+        extra["retained_sha256"] = {"model_artifact": file_sha256(artifact)}
         if report_path:
             paths["results_json"] = report_path
             metrics_path = results_dir / "metrics.json"
@@ -510,17 +518,17 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         return metrics, extra, paths
 
     def _predict_only(
-        self, results_dir: Path, log_path: Path, run_logger: logging.Logger
+        self, expected: str | None, results_dir: Path, log_path: Path, run_logger: logging.Logger
     ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Path]]:
         cfg = self.config
         run_dir = results_dir.parent
         predict_path = cfg.test_path
         if predict_path is None:
             raise ValueError("test_path is required in predict mode.")
-        predict_df = pd.read_csv(predict_path)
+        predict_df = pd.read_csv(predict_path, dtype={cfg.id_column: str} if cfg.id_column else None)
         run_logger.info("Loaded prediction rows=%s from %s", len(predict_df), predict_path)
 
-        bundle = self._load_model_bundle(cfg, results_dir)
+        bundle = self._load_model_bundle(expected, cfg, results_dir)
         feature_cols = bundle.feature_columns
         if cfg.smiles_column and cfg.smiles_column not in predict_df.columns:
             raise ValueError(f"SMILES column '{cfg.smiles_column}' not found in predict data.")
@@ -570,6 +578,8 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             )
 
         predictions = predict_df.copy()
+        self._identify(predictions, cfg.id_column)
+        predictions["y_pred"] = mu_pred
         predictions["gp_mean"] = mu_pred
         predictions["gp_variance"] = var_pred_model
         predictions["gp_std"] = np.sqrt(var_pred_model)
@@ -609,7 +619,21 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             "predictions_csv": predictions_path,
             "log": log_path,
         }
+        model_path = cfg.model_path or (results_dir.parent / "artifacts" / "simple_gp_model.joblib").resolve()
+        paths["model_card"] = write_card(results_dir, bundle, expected or file_sha256(results_dir / model_path), cfg.target_column)
+        paths["metrics_json"] = results_dir / "metrics.json"
+        paths["metrics_json"].write_text(json.dumps(metrics, indent=2), encoding="utf-8")
         return metrics, extra, paths
+
+    @staticmethod
+    def _identify(predictions: pd.DataFrame, column: str | None) -> None:
+        """Keep row identity stable in both training and inference."""
+        predictions["source_row"] = predictions.index.to_numpy() + 1
+        ids = predictions[column] if column else predictions.get("id", predictions.index)
+        if "id" in predictions:
+            predictions["id"] = ids
+        else:
+            predictions.insert(0, "id", ids)
 
     def _maybe_compute_test_metrics(self, predictions: pd.DataFrame, target_column: str) -> dict[str, float] | None:
         """Compute test metrics if a target column is available in predictions."""
@@ -622,8 +646,10 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         rmse = float(np.sqrt(np.mean(residuals ** 2)))
         ss_res = float(np.sum(residuals ** 2))
         ss_tot = float(np.sum((y_true - np.mean(y_true)) ** 2))
-        r2 = float(1 - ss_res / ss_tot) if ss_tot > 0 else float("nan")
-        return {"mae": mae, "rmse": rmse, "r2": r2}
+        values = {"mae": mae, "rmse": rmse}
+        if ss_tot > 0:
+            values["r2"] = float(1 - ss_res / ss_tot)
+        return values
 
     def _build_kernel(self, cfg: SimpleGPConfig) -> tuple[KernelFunc, dict[str, Any]]:
         if cfg.kernel.lower() == "tanimoto":
@@ -635,8 +661,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
     def _default_run_directory(self, job_id: str) -> Path:
         if self.config.run_directory:
             return Path(self.config.run_directory)
-        date_folder = datetime.now().astimezone().date().isoformat()
-        return Path("runs") / date_folder / job_id
+        return default_run_directory("runs", job_id)
 
     def _build_feature_matrix(
         self,
@@ -751,7 +776,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         y_mean: float,
         y_std: float,
         pca_bundle: tuple[Any | None, Any | None] | None,
-    ) -> None:
+    ) -> tuple[Path, SimpleGPModelBundle]:
         """Persist model and preprocessing for reuse."""
         import joblib
 
@@ -776,7 +801,7 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
             kernel=cfg.kernel,
             noise_variance=self._scaled_noise_variance(y_std),
         )
-        model_path = cfg.model_path
+        model_path = cfg.model_path or (results_dir.parent / "artifacts" / "simple_gp_model.joblib").resolve()
         if not model_path.is_absolute():
             if model_path.parts and model_path.parts[0] == "artifacts":
                 model_path = results_dir.parent / model_path
@@ -785,32 +810,19 @@ class SimpleGPWorkflow(Workflow):  # type: ignore[misc]
         model_path.parent.mkdir(parents=True, exist_ok=True)
         joblib.dump(bundle, model_path)
 
-    def _maybe_save_model_bundle(
-        self,
-        cfg: SimpleGPConfig,
-        results_dir: Path,
-        feature_columns: list[str],
-        model: SimpleGP,
-        y_mean: float,
-        y_std: float,
-        pca_bundle: tuple[Any | None, Any | None] | None,
-    ) -> None:
-        """Serialize the model bundle when running in train mode."""
-        if cfg.mode != "train":
-            return
-        self._save_model_bundle(cfg, results_dir, feature_columns, model, y_mean, y_std, pca_bundle)
+        return model_path, bundle
 
-    def _load_model_bundle(self, cfg: SimpleGPConfig, results_dir: Path) -> SimpleGPModelBundle:
-        import joblib
-
-        model_path = cfg.model_path
+    def _load_model_bundle(self, expected: str | None, cfg: SimpleGPConfig, results_dir: Path) -> SimpleGPModelBundle:
+        model_path = cfg.model_path or (results_dir.parent / "artifacts" / "simple_gp_model.joblib").resolve()
         if not model_path.is_absolute():
             model_path = results_dir / model_path
         if not model_path.exists():
             raise FileNotFoundError(f"Model file not found: {model_path}")
-        bundle = joblib.load(model_path)
+        bundle = load_model(model_path, expected)
         if not isinstance(bundle, SimpleGPModelBundle):
             raise ValueError("Loaded model file is not a SimpleGPModelBundle.")
+        if expected and (cfg.feature_columns != bundle.feature_columns or cfg.smiles_column != bundle.smiles_column):
+            raise ValueError("Reviewed feature columns differ from the fitted model")
         return bundle
 
     def _log_normal_to_linear(

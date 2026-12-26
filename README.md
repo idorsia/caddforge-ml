@@ -893,3 +893,37 @@ PyPI Trusted Publisher for the `idorsia` repository, `release.yml` workflow
 and `pypi` environment before pushing release tags. Runtime CADDForge
 dependencies must already be available publicly; publish core first,
 and publish docking/descriptors before MD.
+
+## Portable training and PCA (unreleased)
+
+The Workbench offers local training for Simple GP, Model Zoo and Model Factory,
+and a local PCA tool. Review the CSV header and selected roles before running.
+The browser fixes output filenames and does not accept serialized estimator
+uploads. Use the versioned Host API with a verified retained model for inference.
+The CLI and Python interfaces may open trusted local models. Never deserialize
+a model from an untrusted source.
+
+For a table with columns `code,x,z,y`, bind the CSV to `train` and select
+`feature_columns: [x, z]`, `id_column: code` and `target_column: y`. The
+schema's `x-caddforge-column` metadata identifies roles and the ports whose
+headers supply choices. Select explicit, distinct features in fitted order.
+The optional `test` CSV supplies separate evaluation rows. In `mode: predict`,
+bind `test` to the inference table and `model` to a retained handle instead of
+binding training rows. The target column may be absent from this table.
+Model Zoo accepts its own fitted models, Model Factory outputs and classifier
+threshold derivatives. Simple GP accepts its own models. The trusted worker
+checks the reviewed digest before loading, then validates the bundle type and
+fitted columns. A mismatch fails the job. Keep training and inference library
+versions compatible. Inspect the JSON model card for the digest, features,
+target transform, labels and package versions. Model Factory labels each
+model, card and prediction table separately. Failed subruns remain visible.
+
+Prediction rows carry an ID and a one-based `source_row` within the selected
+CSV data, excluding the header. PCA takes `data` with ordered features and an
+optional ID column. Dropped rows leave gaps in the source ordinals. Explained
+variance fractions use total input variance even for truncated projections.
+The PCA summary records the scaler, feature order and retained components.
+The default Simple GP model location is still `artifacts/simple_gp_model.joblib`
+when its optional path is null. GP latent and observation variances are
+distinct and refer to the fitted target scale after undoing standardization.
+For logged targets use the linear-scale variance columns for original units.

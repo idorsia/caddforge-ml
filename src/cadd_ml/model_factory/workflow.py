@@ -13,7 +13,11 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
-from caddforge.config import BaseConfig
+from caddforge.core.execution import default_run_directory
+from caddforge.core.reporting import reported_workflow, report_stage
+from caddforge.core.runtime_context import RuntimeContext
+from caddforge.core.filesystem import copy_verified, file_sha256
+from ..tables import TableConfig
 from pydantic import Field, model_validator
 from caddforge.core.job import Job, JobStatus
 from caddforge.core.job_registry import record_job, update_status
@@ -25,7 +29,7 @@ from ..model_zoo.workflow import ModelZooConfig, ModelZooWorkflow, MODEL_REGISTR
 logger = logging.getLogger(__name__)
 
 
-class ModelFactoryConfig(BaseConfig):  # type: ignore[misc]
+class ModelFactoryConfig(TableConfig):  # type: ignore[misc]
     """Configuration for fitting multiple models in one run."""
 
     train_path: Path
@@ -74,6 +78,8 @@ class ModelFactoryConfig(BaseConfig):  # type: ignore[misc]
     @model_validator(mode="after")
     def _validate_models(self) -> "ModelFactoryConfig":
         if self.model_names:
+            if len(self.model_names) != len(set(self.model_names)):
+                raise ValueError("Model names must be unique")
             unknown = [m for m in self.model_names if m not in MODEL_REGISTRY]
             if unknown:
                 raise ValueError(f"Unknown model_names {unknown}. Known: {sorted(MODEL_REGISTRY)}")
@@ -119,7 +125,8 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         record_job(job, registry_path=self.config.registry_path)
         return job
 
-    def run(self, job: Job) -> Result:
+    @reported_workflow(__name__)
+    def run(self, job: Job, context: RuntimeContext | None = None) -> Result:
         """Execute the per-model zoo runs and collate summary artifacts."""
         run_dir = job.run_directory or self._default_run_directory(job.id)
         run_dir.mkdir(parents=True, exist_ok=True)
@@ -136,9 +143,10 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
         job.started_at = started_at
         update_status(job.id, JobStatus.RUNNING, started_at=started_at, registry_path=self.config.registry_path)
 
+        report_stage("Model evaluation")
         try:
             metrics_out, extra, paths = self._run_models(run_dir, results_dir, artifacts_dir, run_logger, log_path)
-            status = JobStatus.COMPLETED
+            status = JobStatus.FAILED if metrics_out["models_failed"] else JobStatus.COMPLETED
         except Exception as exc:  # pragma: no cover
             run_logger.exception("Model Factory run failed")
             status = JobStatus.FAILED
@@ -180,6 +188,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
 
         summaries: list[ModelSummary] = []
         for model_name in model_list:
+            report_stage(f"Evaluate {model_name}")
             run_logger.info("Running model %s", model_name)
             model_dir = run_dir / model_name
             model_dir.mkdir(parents=True, exist_ok=True)
@@ -221,7 +230,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             res = mz_workflow.run(mz_job)
             if res.status != JobStatus.COMPLETED:
                 run_logger.info("Model %s failed: %s", model_name, res.metrics)
-                summaries.append(ModelSummary(model=model_name, metrics=res.metrics, paths={}, uncertainty_correlation=None, task=cfg.task or "unknown"))
+                summaries.append(ModelSummary(model=model_name, metrics=res.metrics, paths={}, uncertainty_correlation=None, task=cfg.task or "unknown", confusion_matrix=None))
                 continue
             preds_path = res.paths.get("predictions_csv")
             corr = None
@@ -231,29 +240,24 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             if cfg.task == "regression" and preds_path:
                 ols_metrics = self._ols_fit_metrics(preds_path)
             confusion = None
-            if cfg.task == "classification":
+            if res.extra["task"] == "classification" and res.extra["class_count"] == 2:
                 confusion = self._maybe_confusion_matrix(
                     preds_path,
                     cfg.classification_thresholds,
-                    cfg.positive_class,
+                    res.extra["positive_class"],
                 )
             # pool artifacts into main artifacts dir
             model_artifact_path = res.paths.get("model_artifact")
             if model_artifact_path:
-                try:
-                    import shutil
-
-                    dest = artifacts_dir / f"{model_name}_model.joblib"
-                    shutil.copy2(model_artifact_path, dest)
-                except Exception:
-                    run_logger.info("Failed to pool artifact for %s", model_name)
+                dest = artifacts_dir / f"{model_name}_model.joblib"
+                copy_verified(model_artifact_path, dest)
             summaries.append(
                 ModelSummary(
                     model=model_name,
                     metrics={**res.metrics, **ols_metrics},
                     paths={k: str(v) for k, v in res.paths.items()},
                     uncertainty_correlation=corr,
-                    task=cfg.task or "unknown",
+                    task=res.extra["task"],
                     confusion_matrix=confusion,
                 )
             )
@@ -278,6 +282,17 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
             "summary_json": summary_json,
             "log": log_path,
         }
+        extra["retained_sha256"] = {}
+        for summary in summaries:
+            if summary.paths:
+                model = artifacts_dir / f"{summary.model}_model.joblib"
+                key = f"{summary.model}_model"
+                paths[key] = model
+                extra["retained_sha256"][key] = file_sha256(model)
+                paths[f"{summary.model}_card"] = Path(summary.paths["model_card"])
+                paths[f"{summary.model}_predictions"] = Path(summary.paths["predictions_csv"])
+        metrics_out["models_succeeded"] = sum(bool(m.paths) for m in summaries)
+        metrics_out["models_failed"] = len(summaries) - metrics_out["models_succeeded"]
         return metrics_out, extra, paths
 
     def _ols_fit_metrics(self, predictions_csv: Path) -> dict[str, float]:
@@ -382,8 +397,7 @@ class ModelFactoryWorkflow(Workflow):  # type: ignore[misc]
     def _default_run_directory(self, job_id: str) -> Path:
         if self.config.run_directory:
             return Path(self.config.run_directory)
-        date_folder = datetime.now().astimezone().date().isoformat()
-        return Path("runs") / date_folder / job_id
+        return default_run_directory("runs", job_id)
 
     def _write_config(self, path: Path) -> None:
         data = self.config.model_dump()

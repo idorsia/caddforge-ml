@@ -39,6 +39,9 @@ allow-direct-references = true
 [tool.hatch.build.targets.wheel]
 packages = ["src/cadd_ml"]
 
+[project.entry-points."caddforge.gui_extensions"]
+ml-gui = "cadd_ml.gui_extension:MLGuiExtension"
+
 [tool.pytest.ini_options]
 markers = [
   "external: requires external scientific runtimes or bundled reference databases",

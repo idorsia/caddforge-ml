@@ -166,4 +166,4 @@ if find_spec("caddforge.host") is not None:
     if hasattr(import_module("caddforge.host.catalog"), "host_outputs"):
         from .portable import configure
 
-        configure(ExploreClassifierTool, ThresholdTool, ModelZooTool)
+        configure(ExploreClassifierTool, ThresholdTool, ModelZooTool, SimpleGPTool, PCATool, ModelFactoryTool)
