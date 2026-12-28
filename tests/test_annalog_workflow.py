@@ -2621,7 +2621,7 @@ def test_example_config_runs_end_to_end(tmp_path: Path) -> None:
 def test_num_workers_follows_the_caddforge_convention() -> None:
     """An explicit value wins; 0 auto-detects from the runtime context.
 
-    Mirrors ``caddforge-docking``'s iDockYa ``num_workers`` semantics so the
+    Mirrors ``caddforge-docking``'s IDockYa ``num_workers`` semantics so the
     field means the same thing across the toolbox.
     """
     from cadd_ml.analogs.annalog_backend import resolve_num_workers
