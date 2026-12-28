@@ -269,7 +269,7 @@ def resolve_num_workers(configured: int, context: Any | None = None) -> int:
     """Resolve the CPU budget for generation.
 
     Mirrors the ``num_workers`` convention used elsewhere in CADDForge
-    (``caddforge-docking``'s iDockYa workflow): an explicit positive value wins,
+    (``caddforge-docking``'s IDockYa workflow): an explicit positive value wins,
     ``0`` auto-detects from the allocated runtime's ``cpus_per_task``, and a bare
     local run falls back to one core.
 
